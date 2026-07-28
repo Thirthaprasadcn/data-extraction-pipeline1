@@ -1,0 +1,34 @@
+{
+  "enums": {
+    "difficulty": ["EASY", "MEDIUM", "HARD"],
+    "cognitive_level": ["REMEMBER", "UNDERSTAND", "APPLY", "ANALYZE", "EVALUATE", "CREATE"],
+    "question_type": ["MCQ", "SHORT_ANSWER", "LONG_ANSWER", "TRUE_FALSE", "FILL_IN_THE_BLANK"],
+    "validation_status": ["PENDING", "APPROVED", "REJECTED"],
+    "curriculum_status": ["ACTIVE", "ORPHAN"]
+  },
+  "required_fields": [
+    "question_id",
+    "board_id",
+    "grade",
+    "subject",
+    "curriculum_id",
+    "question_type",
+    "question_text_en",
+    "correct_answer",
+    "marks",
+    "difficulty",
+    "cognitive_level",
+    "validation_status",
+    "source_reference"
+  ],
+  "natural_key_no_pipe_fields": ["board_id", "grade", "subject", "source_reference"],
+  "extractor": {
+    "max_retries": 3,
+    "questions_per_chunk": 5,
+    "chunk_granularity": "section",
+    "prompt_template_path": "prompt_template.txt"
+  },
+  "upsert": {
+    "batch_size": 100
+  }
+}

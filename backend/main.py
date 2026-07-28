@@ -1,0 +1,799 @@
+"""
+backend/main.py
+---------------
+FastAPI backend for the ODEE PDF → Questions → Excel extractor.
+
+Drives the Karnataka-Board TSV extraction path (pipeline/tsv_extractor.py). The
+Next.js frontend calls these endpoints:
+
+  GET  /api/health      — liveness probe (open, for platform health checks).
+  GET  /api/config      — level/subject/model presets for the UI form (open).
+  POST /api/extract_tsv — multipart PDF upload + params → TSV rows JSON (gated).
+  POST /api/export_tsv  — TSV string → .xlsx download (gated).
+
+Configuration is entirely environment-driven — see .env.example:
+
+  OPENAI_API_KEY   server-side key, so users never supply their own
+  APP_PASSWORD     shared password for the gated endpoints (blank ⇒ gate off)
+  ALLOWED_ORIGINS  comma-separated CORS allowlist (blank ⇒ all origins)
+  MAX_UPLOAD_MB    upload size cap in megabytes (default 30)
+  LOG_JSON         set to 1 to emit one JSON object per log line
+
+Run:  uvicorn backend.main:app --port 8000  (from the repo root)
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+# Ensure the repo root is importable when run as `uvicorn backend.main:app`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import json
+import logging
+import os
+import re
+import secrets
+import tempfile
+import time
+import urllib.parse
+import uuid
+from typing import List
+
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+
+from pipeline.pdf_extract import extract_pdf_text, split_pdf_into_sections, _fast_text_pypdf
+from pipeline.ingester import _extract_text_layer
+from pipeline.tsv_extractor import (
+    TSV_COLUMNS,
+    InputTooLargeError,
+    extract_tsv,
+    extract_tsv_chapterwise,
+    extract_tsv_sectionwise,
+    merge_tsv_parts,
+    parse_tsv,
+    tsv_sheets_to_workbook,
+    tsv_to_workbook,
+)
+
+# ---------------------------------------------------------------------------
+# Environment configuration
+# ---------------------------------------------------------------------------
+
+# Load a local .env for development convenience. Real deployments inject env
+# vars directly, so a missing file is normal and never an error. override=False
+# means an explicitly-exported variable always wins over the file.
+#
+# ODEE_SKIP_DOTENV exists for the tests: they reimport this module under a
+# patched environment, and without the opt-out a developer's local .env would
+# leak back in and make results depend on an untracked file.
+if not os.environ.get("ODEE_SKIP_DOTENV"):
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv(Path(__file__).resolve().parent.parent / ".env", override=False)
+    except ImportError:  # python-dotenv absent — env must come from the process
+        pass
+
+
+def _env(name: str, default: str = "") -> str:
+    return os.environ.get(name, default).strip()
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(_env(name) or default)
+    except ValueError:
+        return default
+
+
+# Accept OPENAI_API_KEY_1 as an intuitive alias for the first pool slot.
+OPENAI_API_KEY = _env("OPENAI_API_KEY") or _env("OPENAI_API_KEY_1")
+
+# Extra keys let the extractor round-robin chapter/mark-band requests across
+# several OpenAI accounts instead of queuing them all behind one key's rate
+# limit — see pipeline/tsv_extractor._extract_units. Blank slots are ignored,
+# so operators can fill in as few or as many (up to 6) as they have.
+OPENAI_API_KEYS = [
+    k for k in (
+        OPENAI_API_KEY,
+        _env("OPENAI_API_KEY_2"), _env("OPENAI_API_KEY_3"), _env("OPENAI_API_KEY_4"),
+        _env("OPENAI_API_KEY_5"), _env("OPENAI_API_KEY_6"),
+    ) if k
+]
+
+APP_PASSWORD = _env("APP_PASSWORD")
+MAX_UPLOAD_MB = _env_int("MAX_UPLOAD_MB", 30)
+MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
+MIN_QUESTIONS_PER_PDF = _env_int("MIN_QUESTIONS_PER_PDF", 70)
+MAX_QUESTIONS_PER_PDF = _env_int("MAX_QUESTIONS_PER_PDF", 80)
+_ALLOWED_ORIGINS_RAW = _env("ALLOWED_ORIGINS")
+ALLOWED_ORIGINS = [o.strip() for o in _ALLOWED_ORIGINS_RAW.split(",") if o.strip()]
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+
+logger = logging.getLogger("odee.api")
+logging.basicConfig(
+    level=getattr(logging, _env("LOG_LEVEL", "INFO").upper(), logging.INFO),
+    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+)
+_LOG_JSON = _env("LOG_JSON", "0") == "1"
+
+
+def log_event(event: str, **fields) -> None:
+    """Emit one structured log line.
+
+    Never pass an API key or any other secret in *fields* — these lines go to
+    the platform's log aggregator.
+    """
+    if _LOG_JSON:
+        logger.info(json.dumps({"event": event, **fields}, default=str))
+    else:
+        logger.info("%s %s", event, " ".join(f"{k}={v}" for k, v in fields.items()))
+
+
+app = FastAPI(title="ODEE Extraction API", version="1.1.0")
+
+# An empty ALLOWED_ORIGINS means "any origin" — convenient locally, wrong in
+# production, so it is called out loudly at boot rather than failing silently.
+if ALLOWED_ORIGINS:
+    _cors_origins = ALLOWED_ORIGINS
+else:
+    _cors_origins = ["*"]
+    logger.warning(
+        "ALLOWED_ORIGINS is unset — accepting requests from ANY origin. "
+        "Set it to your frontend URL before exposing this publicly."
+    )
+
+if not APP_PASSWORD:
+    logger.warning(
+        "APP_PASSWORD is unset — /api/extract_tsv and /api/export_tsv are "
+        "UNAUTHENTICATED. Set it before exposing this publicly."
+    )
+if not OPENAI_API_KEYS:
+    logger.warning(
+        "OPENAI_API_KEY is unset — extraction will fail unless the caller "
+        "supplies a key with the request."
+    )
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins,
+    allow_methods=["GET", "POST"],
+    allow_headers=["*"],
+)
+
+
+# ---------------------------------------------------------------------------
+# Access control
+# ---------------------------------------------------------------------------
+
+
+def require_access(x_access_password: str = Header(default="")) -> None:
+    """Gate an endpoint behind the shared password.
+
+    A blank APP_PASSWORD disables the check entirely so local development needs
+    no setup. compare_digest keeps the comparison constant-time.
+    """
+    if not APP_PASSWORD:
+        return
+    if not secrets.compare_digest(x_access_password or "", APP_PASSWORD):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or missing access password.",
+        )
+
+
+def _resolve_api_key(supplied: str) -> str:
+    """Prefer a caller-supplied key, else fall back to the server's own."""
+    key = (supplied or "").strip() or (OPENAI_API_KEYS[0] if OPENAI_API_KEYS else "")
+    if not key:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "The server has no OpenAI API key configured. Set OPENAI_API_KEY "
+                "in the backend environment."
+            ),
+        )
+    return key
+
+
+def _resolve_api_keys(supplied: str) -> tuple[list[str], str]:
+    """Return (keys, provider) — always OpenAI.
+
+    A key the caller types into the form is used alone — it's their account,
+    not the operator's pool, that should get charged. Only when no key is
+    supplied does the request draw on the server's full key pool for parallel
+    extraction.
+    """
+    supplied = (supplied or "").strip()
+    if supplied:
+        return [supplied], "openai"
+
+    if OPENAI_API_KEYS:
+        return OPENAI_API_KEYS, "openai"
+
+    raise HTTPException(
+        status_code=503,
+        detail=(
+            "No OpenAI API key configured. Set OPENAI_API_KEY in the backend "
+            "environment (.env file)."
+        ),
+    )
+
+
+async def _read_capped(upload: UploadFile, max_bytes: int) -> bytes:
+    """Read an upload, aborting once it exceeds *max_bytes*.
+
+    Streaming in chunks matters: a plain ``await upload.read()`` buffers the
+    whole file into memory first, so an oversized upload would already have
+    done the damage by the time any size check ran.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    f"File is larger than the {max_bytes // (1024 * 1024)} MB limit. "
+                    "Upload a single chapter rather than a whole textbook."
+                ),
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+# ---------------------------------------------------------------------------
+# Open endpoints
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/health")
+def health() -> dict:
+    """Liveness probe. Intentionally unauthenticated and free of config detail."""
+    return {"status": "ok"}
+
+
+@app.get("/api/config")
+def get_config() -> dict:
+    """Presets the UI form is built from. Safe to call unauthenticated."""
+    return {
+        "tsv_languages": [
+            "auto", "en", "kn", "hi", "ta", "te", "mr", "ur", "sa", "ml", "bn", "gu", "pa", "or", "as",
+        ],
+        "question_selections": QUESTION_SELECTIONS,
+        "tsv_columns": TSV_COLUMNS,
+        "tsv_models": TSV_MODELS,
+        "levels": LEVELS,
+        "extraction_modes": [
+            {"id": "complete", "label": "Maximum — parallel page sections (recommended)"},
+            {"id": "fast", "label": "Fast — parallel by mark (single chapter)"},
+        ],
+        # Lets the UI show a password field only when the gate is actually on,
+        # and skip asking for an API key when the server already has one.
+        "auth_required": bool(APP_PASSWORD),
+        "server_key_configured": bool(OPENAI_API_KEYS),
+        # How many API key slots are filled in — lets the UI say
+        # "extracting with N keys in parallel" instead of just yes/no.
+        "server_key_count": len(OPENAI_API_KEYS),
+        "question_target": {
+            "minimum": MIN_QUESTIONS_PER_PDF,
+            "maximum": MAX_QUESTIONS_PER_PDF,
+        },
+        "max_upload_mb": MAX_UPLOAD_MB,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Karnataka-Board LBA → strict TSV mode
+# ---------------------------------------------------------------------------
+
+QUESTION_SELECTIONS = [
+    "All Questions", "Only 1 Mark", "Only 2-5 Marks", "MCQs Only", "Long Answers Only",
+]
+
+# Model presets. The field is a free-text combo box, so this is a shortlist.
+TSV_MODELS = [
+    "gpt-4o-mini",    # fastest & cheapest
+    "gpt-4o",         # higher quality
+    "gpt-4.1-mini",   # high daily quota, larger output ceiling
+    "gpt-4.1",        # largest output ceiling
+]
+
+# Subject lists by level range.
+_MIDDLE_SCHOOL_SUBJECTS = [
+    "English", "Kannada", "Hindi", "Mathematics", "Science",
+    "Social Science", "Sanskrit",
+]
+_HIGH_SCHOOL_SUBJECTS = [
+    "Science", "Mathematics", "Social Science", "English", "Kannada",
+    "Hindi", "Sanskrit",
+]
+_PUC_SUBJECTS = [
+    "Physics", "Chemistry", "Mathematics", "Biology", "Electronics",
+    "Computer Science", "Statistics", "Accountancy", "Business Studies",
+    "Economics", "History", "Political Science", "Sociology", "Psychology",
+    "Geography", "Kannada", "English", "Hindi", "Sanskrit",
+]
+
+# Level presets — from 5th standard to 2nd PUC.
+LEVELS = [
+    {"id": "CLASS5", "label": "Class 5", "board_id": "KARNATAKA_STATE",
+     "grade": "5", "subjects": _MIDDLE_SCHOOL_SUBJECTS},
+    {"id": "CLASS6", "label": "Class 6", "board_id": "KARNATAKA_STATE",
+     "grade": "6", "subjects": _MIDDLE_SCHOOL_SUBJECTS},
+    {"id": "CLASS7", "label": "Class 7", "board_id": "KARNATAKA_STATE",
+     "grade": "7", "subjects": _MIDDLE_SCHOOL_SUBJECTS},
+    {"id": "CLASS8", "label": "Class 8", "board_id": "KARNATAKA_STATE",
+     "grade": "8", "subjects": _HIGH_SCHOOL_SUBJECTS},
+    {"id": "CLASS9", "label": "Class 9", "board_id": "KARNATAKA_STATE",
+     "grade": "9", "subjects": _HIGH_SCHOOL_SUBJECTS},
+    {"id": "SSLC", "label": "SSLC — Class 10", "board_id": "KARNATAKA_STATE",
+     "grade": "10", "subjects": _HIGH_SCHOOL_SUBJECTS},
+    {"id": "PUC1", "label": "1st PUC — Class 11", "board_id": "KARNATAKA_PUC",
+     "grade": "11", "subjects": _PUC_SUBJECTS},
+    {"id": "PUC2", "label": "2nd PUC — Class 12", "board_id": "KARNATAKA_PUC",
+     "grade": "12", "subjects": _PUC_SUBJECTS},
+]
+
+
+# Raised by pdf2image / pytesseract when the OCR toolchain is absent. These
+# mean "this machine cannot read scans", never "this file is broken".
+_OCR_DEPENDENCY_ERRORS = {
+    "PDFInfoNotInstalledError",
+    "PDFPageCountError",
+    "PDFPopplerTimeoutError",
+    "TesseractNotFoundError",
+}
+
+_OCR_MISSING_DETAIL = (
+    "This PDF is a scan with no text layer, so it needs OCR — but the OCR "
+    "tools are not installed on the server. The PDF itself is fine. "
+    "Install poppler and tesseract (with the language pack matching the PDF's "
+    "script), or run the backend via the provided Dockerfile, which includes "
+    "them. On Windows: install poppler and Tesseract-OCR, then set "
+    "POPPLER_PATH, TESSERACT_CMD and OCR_LANG in .env."
+)
+
+
+# ---------------------------------------------------------------------------
+# PDF metadata auto-detection (heuristic, no LLM)
+# ---------------------------------------------------------------------------
+
+
+def detect_metadata_from_text(text: str) -> dict:
+    """Detect board, grade, subject, and chapter from PDF text (first few pages)."""
+    text_lower = text.lower()
+    first_2000 = text[:2000]  # Focus on cover/title page
+
+    # --- Board & Grade detection ---
+    board_id = ""
+    grade = ""
+    level_id = ""
+
+    # PUC patterns (check first — more specific)
+    if any(p in text_lower for p in ["2nd puc", "ii puc", "second puc", "class 12", "class xii", "class-12", "12th"]):
+        board_id = "KARNATAKA_PUC"
+        grade = "12"
+        level_id = "PUC2"
+    elif any(p in text_lower for p in ["1st puc", "i puc", "first puc", "class 11", "class xi", "class-11", "11th"]):
+        board_id = "KARNATAKA_PUC"
+        grade = "11"
+        level_id = "PUC1"
+    elif any(p in text_lower for p in ["sslc", "class 10", "class x ", "class-10", "10th standard", "10th std", "10th"]):
+        board_id = "KARNATAKA_STATE"
+        grade = "10"
+        level_id = "SSLC"
+    elif any(p in text_lower for p in ["class 9", "class ix", "class-9", "9th standard", "9th std", "9th"]):
+        board_id = "KARNATAKA_STATE"
+        grade = "9"
+        level_id = "CLASS9"
+    elif any(p in text_lower for p in ["class 8", "class viii", "class-8", "8th standard", "8th std", "8th"]):
+        board_id = "KARNATAKA_STATE"
+        grade = "8"
+        level_id = "CLASS8"
+    elif any(p in text_lower for p in ["class 7", "class vii", "class-7", "7th standard", "7th std", "7th"]):
+        board_id = "KARNATAKA_STATE"
+        grade = "7"
+        level_id = "CLASS7"
+    elif any(p in text_lower for p in ["class 6", "class vi", "class-6", "6th standard", "6th std", "6th"]):
+        board_id = "KARNATAKA_STATE"
+        grade = "6"
+        level_id = "CLASS6"
+    elif any(p in text_lower for p in ["class 5", "class v ", "class-5", "5th standard", "5th std", "5th"]):
+        board_id = "KARNATAKA_STATE"
+        grade = "5"
+        level_id = "CLASS5"
+
+    # Fallback: try to detect grade from common filename patterns in text
+    if not grade:
+        grade_match = re.search(r'\b(\d{1,2})(?:th|st|nd|rd)\b', text_lower[:500])
+        if grade_match:
+            g = grade_match.group(1)
+            if 5 <= int(g) <= 12:
+                grade = g
+                board_id = "KARNATAKA_PUC" if int(g) >= 11 else "KARNATAKA_STATE"
+                level_id = {"5": "CLASS5", "6": "CLASS6", "7": "CLASS7", "8": "CLASS8",
+                           "9": "CLASS9", "10": "SSLC", "11": "PUC1", "12": "PUC2"}.get(g, "")
+
+    # --- Subject detection ---
+    subject = ""
+    SUBJECT_PATTERNS = [
+        (r'\bphysics\b', 'Physics'),
+        (r'\bchemistry\b', 'Chemistry'),
+        (r'\bmathematics\b', 'Mathematics'),
+        (r'\bbiology\b', 'Biology'),
+        (r'\bscience\b(?!\s+(?:social|political))', 'Science'),
+        (r'\bsocial\s+science\b', 'Social Science'),
+        (r'\baccountancy\b', 'Accountancy'),
+        (r'\bbusiness\s+studies\b', 'Business Studies'),
+        (r'\beconomics\b', 'Economics'),
+        (r'\bcomputer\s+science\b', 'Computer Science'),
+        (r'\bstatistics\b', 'Statistics'),
+        (r'\bhistory\b', 'History'),
+        (r'\bpolitical\s+science\b', 'Political Science'),
+        (r'\bsociology\b', 'Sociology'),
+        (r'\bpsychology\b', 'Psychology'),
+        (r'\bgeography\b', 'Geography'),
+        (r'\belectronics\b', 'Electronics'),
+        (r'\bkannada\b|\u0c95\u0ca8\u0ccd\u0ca8\u0ca1', 'Kannada'),
+        (r'\bhindi\b|\u0939\u093f\u0928\u094d\u0926\u0940|\u0939\u093f\u0902\u0926\u0940', 'Hindi'),
+        (r'\benglish\b', 'English'),
+        (r'\bsanskrit\b|\u0938\u0902\u0938\u094d\u0915\u0943\u0924', 'Sanskrit'),
+    ]
+
+    for pattern, subj_name in SUBJECT_PATTERNS:
+        if re.search(pattern, text_lower if 'kannada' not in pattern.lower() else text[:3000]):
+            subject = subj_name
+            break
+
+    # --- Chapter detection ---
+    chapter_name = ""
+    # Try "Chapter N: Title" or "Chapter N - Title" patterns
+    ch_match = re.search(
+        r'chapter\s*[\-:.]?\s*\d+\s*[\-:.]\s*(.+?)(?:\n|$)',
+        first_2000, re.IGNORECASE
+    )
+    if ch_match:
+        chapter_name = ch_match.group(1).strip()[:80]
+
+    # Confidence
+    detected_count = sum(1 for v in [board_id, grade, subject] if v)
+    confidence = "high" if detected_count == 3 else "medium" if detected_count >= 2 else "low"
+
+    return {
+        "board_id": board_id,
+        "grade": grade,
+        "subject": subject,
+        "chapter_name": chapter_name,
+        "level_id": level_id,
+        "confidence": confidence,
+    }
+
+
+@app.post("/api/detect_metadata", dependencies=[Depends(require_access)])
+async def detect_metadata_endpoint(
+    file: UploadFile = File(...),
+) -> dict:
+    """Auto-detect board, class, subject, and chapter from PDF cover pages."""
+    data = await _read_capped(file, MAX_UPLOAD_BYTES)
+    if not data:
+        raise HTTPException(status_code=400, detail="Uploaded file was empty.")
+
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+        tmp.write(data)
+        tmp_path = tmp.name
+    try:
+        try:
+            text = _fast_text_pypdf(tmp_path)
+            if not text or len(text.strip()) < 50:
+                text = _extract_text_layer(tmp_path)
+        except Exception:
+            text = ""
+
+        if not text:
+            return {
+                "board_id": "", "grade": "", "subject": "",
+                "chapter_name": "", "level_id": "", "confidence": "low",
+            }
+
+        return detect_metadata_from_text(text)
+    finally:
+        os.unlink(tmp_path)
+
+
+@app.post("/api/extract_tsv", dependencies=[Depends(require_access)])
+async def extract_tsv_endpoint(
+    file: UploadFile = File(...),
+    class_value: str = Form("10"),
+    subject: str = Form("Science"),
+    chapter_name: str = Form(""),
+    question_selection: str = Form("All Questions"),
+    language: str = Form("auto"),
+    board_id: str = Form("KARNATAKA_STATE"),
+    model: str = Form("gpt-4o-mini"),
+    api_key: str = Form(""),
+    max_tokens: int = Form(16000),
+    mode: str = Form("complete"),
+) -> dict:
+    run_id = uuid.uuid4().hex[:12]
+    started = time.monotonic()
+    resolved_keys, provider = _resolve_api_keys(api_key)
+
+    data = await _read_capped(file, MAX_UPLOAD_BYTES)
+    if not data:
+        raise HTTPException(status_code=400, detail="Uploaded file was empty.")
+
+    log_event(
+        "extract.start",
+        run_id=run_id,
+        filename=file.filename or "upload.pdf",
+        bytes=len(data),
+        mode=mode,
+        model=model,
+        provider=provider,
+        api_keys=len(resolved_keys),
+        subject=subject,
+        class_value=class_value,
+        selection=question_selection,
+        language=language,
+    )
+
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+        tmp.write(data)
+        tmp_path = tmp.name
+    try:
+        # extract_pdf_text falls back pypdf → pdfminer → OCR, but pdfminer
+        # raises on a corrupt or non-PDF payload rather than returning empty.
+        # Without this guard that surfaces as an unhandled 500 + stack trace.
+        try:
+            # When language is "auto", infer OCR language from the subject.
+            # This ensures English chapters use English OCR, not Kannada.
+            ocr_language = language
+            if ocr_language == "auto" and subject:
+                subj_lower = subject.lower()
+                if subj_lower in ("english",):
+                    ocr_language = "en"
+                elif subj_lower in ("kannada",):
+                    ocr_language = "kn"
+                elif subj_lower in ("hindi", "sanskrit"):
+                    ocr_language = "hi"
+            pdf_text = extract_pdf_text(tmp_path, language=ocr_language)
+        except Exception as exc:
+            name = type(exc).__name__
+            if name in _OCR_DEPENDENCY_ERRORS:
+                # The PDF is fine — it is a scan, and the OCR toolchain that
+                # scans require is not installed. Saying "corrupt PDF" here
+                # sends people off investigating a perfectly good file.
+                log_event("extract.ocr_missing", run_id=run_id, error=name)
+                raise HTTPException(status_code=503, detail=_OCR_MISSING_DETAIL)
+            log_event("extract.unreadable", run_id=run_id, error=str(exc)[:200])
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "The file could not be read as a PDF. Check that it is a "
+                    f"valid, uncorrupted PDF document. ({name})"
+                ),
+            )
+
+        if not (pdf_text and pdf_text.strip()):
+            log_event("extract.no_text", run_id=run_id)
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "No extractable text. The PDF appears to be scanned, and OCR "
+                    "either is not installed or could not read it. If the scan is "
+                    "in a script this server's OCR doesn't have a language pack "
+                    "for, install the matching tesseract-ocr-<lang> package."
+                ),
+            )
+
+        log_event(
+            "extract.text_extracted",
+            run_id=run_id,
+            text_length=len(pdf_text),
+            first_200=pdf_text[:200].replace('\n', ' '),
+        )
+
+        try:
+            if mode == "fast":
+                # Single chapter, one request per mark band.
+                outcome = extract_tsv(
+                    pdf_text, class_value, subject, chapter_name, question_selection,
+                    api_keys=resolved_keys, model=model, max_tokens=int(max_tokens),
+                    language=language, board_id=board_id,
+                    min_questions=MIN_QUESTIONS_PER_PDF,
+                    max_questions=MAX_QUESTIONS_PER_PDF,
+                    provider=provider,
+                )
+            else:
+                # Complete: preserve page ranges, spread sections across every
+                # configured key, then merge/deduplicate/cap once per PDF.
+                sections = split_pdf_into_sections(
+                    tmp_path, pdf_text,
+                    # Ten 2-5 page sections normally yield ~8 questions each;
+                    # five keys process two sections apiece.
+                    desired_sections=max(len(resolved_keys), 10), max_pages=5,
+                )
+                outcome = extract_tsv_sectionwise(
+                    sections, class_value, subject, question_selection,
+                    api_keys=resolved_keys, model=model, max_tokens=int(max_tokens),
+                    language=language, board_id=board_id, chapter_name=chapter_name,
+                    min_questions=MIN_QUESTIONS_PER_PDF,
+                    max_questions=MAX_QUESTIONS_PER_PDF,
+                    provider=provider,
+                )
+            tsv = outcome.tsv
+        except InputTooLargeError as exc:
+            log_event("extract.too_large", run_id=run_id, chars=len(pdf_text))
+            raise HTTPException(status_code=413, detail=str(exc))
+        except HTTPException:
+            raise
+        except Exception as exc:
+            log_event("extract.llm_failed", run_id=run_id, error=str(exc)[:300])
+            raise HTTPException(status_code=502, detail=f"LLM extraction failed: {exc}")
+    finally:
+        os.unlink(tmp_path)
+
+    parsed = parse_tsv(tsv)
+    header = [c.strip() for c in parsed[0]] if parsed else TSV_COLUMNS
+    has_header = bool(header) and header[0].lower() == "board_id"
+    cols = header if has_header else TSV_COLUMNS
+    body = parsed[1:] if has_header else parsed
+    width = len(cols)
+    rows = [dict(zip(cols, (r + [""] * width)[:width])) for r in body]
+
+    if len(rows) == 0:
+        log_event(
+            "extract.zero_rows",
+            run_id=run_id,
+            tsv_length=len(tsv),
+            tsv_preview=tsv[:300].replace('\n', '\\n') if tsv else "(empty)",
+            outcome_warnings=len(outcome.warnings),
+        )
+
+    log_event(
+        "extract.done",
+        run_id=run_id,
+        rows=len(rows),
+        chapters=outcome.chapters,
+        requests=outcome.requests_made,
+        warnings=len(outcome.warnings),
+        prompt_tokens=outcome.prompt_tokens,
+        completion_tokens=outcome.completion_tokens,
+        pdf_chars=len(pdf_text),
+        duration_s=round(time.monotonic() - started, 1),
+    )
+    return {
+        "tsv": tsv,
+        "columns": cols,
+        "rows": rows,
+        "count": len(rows),
+        "chapters": outcome.chapters,
+        "requests": outcome.requests_made,
+        # Non-fatal problems the user should see, each tagged with its kind
+        # (truncated / missing_options / request_failed) so the UI can show
+        # an accurate message instead of lumping every problem under one
+        # "cut off" heading.
+        "warnings": [w.as_dict() for w in outcome.warnings],
+        # Lets the operator track a daily token allowance without guessing.
+        "tokens": {
+            "prompt": outcome.prompt_tokens,
+            "completion": outcome.completion_tokens,
+            "total": outcome.total_tokens,
+        },
+    }
+
+
+class TsvPayload(BaseModel):
+    tsv: str = ""
+    # Used to name the download. Optional so older callers keep working.
+    subject: str = ""
+    chapter: str = ""
+    class_value: str = ""
+
+
+# Deny only what is genuinely unsafe: path separators, the characters Windows
+# forbids in a filename, and control codes. An allowlist such as [\w.-] would
+# be wrong here — \w covers letters and digits but not combining marks, so it
+# quietly destroys Indic script (the vowel signs and virama in "ವಿಜ್ಞಾನ" are
+# category Mn, not letters).
+_FILENAME_UNSAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f\x7f]+')
+
+
+def _clean_filename_part(part: str) -> str:
+    cleaned = _FILENAME_UNSAFE.sub("", part)
+    # Collapse repeatedly so "....." cannot leave a ".." behind.
+    while ".." in cleaned:
+        cleaned = cleaned.replace("..", "")
+    cleaned = re.sub(r"\s+", "-", cleaned.strip())
+    return cleaned.strip("._-")
+
+
+def build_export_filename(subject: str, chapter: str, class_value: str) -> str:
+    """Compose a descriptive .xlsx filename from the run's own values.
+
+    A fixed name means every download lands as "karnataka_questions (1).xlsx",
+    "(2)", and so on — indistinguishable once they are in a downloads folder.
+    Naming the file after what it contains makes the export self-describing.
+
+    Falls back to a generic name only when nothing useful was supplied.
+    """
+    parts = [p.strip() for p in (subject, chapter) if p and p.strip()]
+    if class_value and class_value.strip():
+        parts.append(f"Class{class_value.strip()}")
+
+    stem = "_".join(filter(None, (_clean_filename_part(p) for p in parts)))
+    stem = re.sub(r"_{2,}", "_", stem).strip("._-")
+    return f"{stem[:120]}.xlsx" if stem else "karnataka_questions.xlsx"
+
+
+def _content_disposition(filename: str) -> str:
+    """Build a Content-Disposition that survives non-ASCII filenames.
+
+    Chapter names are often in Kannada or Devanagari script, which cannot go in
+    a bare filename= parameter. RFC 5987's filename*= carries the real name for
+    modern clients while the ASCII filename= stays as a fallback.
+    """
+    ascii_name = filename.encode("ascii", "ignore").decode("ascii").strip("_-") or "questions.xlsx"
+    if not ascii_name.endswith(".xlsx"):
+        ascii_name += ".xlsx"
+    quoted = urllib.parse.quote(filename, safe="")
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quoted}"
+
+
+@app.post("/api/export_tsv", dependencies=[Depends(require_access)])
+def export_tsv_endpoint(payload: TsvPayload):
+    xlsx = tsv_to_workbook(payload.tsv)
+    filename = build_export_filename(payload.subject, payload.chapter, payload.class_value)
+    return StreamingResponse(
+        iter([xlsx]),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": _content_disposition(filename)},
+    )
+
+
+class BatchSubjectSheet(BaseModel):
+    subject: str = ""
+    # One TSV string per chapter/PDF, already in upload order — merged into
+    # one sheet server-side so chapters never mix across subjects.
+    tsvs: List[str] = []
+
+
+class BatchExportPayload(BaseModel):
+    sheets: List[BatchSubjectSheet] = []
+    class_value: str = ""
+
+
+@app.post("/api/export_tsv_batch", dependencies=[Depends(require_access)])
+def export_tsv_batch_endpoint(payload: BatchExportPayload):
+    """Combine every subject processed in a multi-PDF batch into one workbook.
+
+    Each subject becomes its own sheet, its chapters merged in the order they
+    were uploaded (:func:`merge_tsv_parts`) — the frontend accumulates results
+    per subject across sequential single-file /api/extract_tsv calls and
+    posts the whole set here in one go.
+    """
+    sheets = [
+        (s.subject or "Sheet", merge_tsv_parts(s.tsvs))
+        for s in payload.sheets if s.tsvs
+    ]
+    xlsx = tsv_sheets_to_workbook(sheets)
+    subjects_label = "+".join(s.subject for s in payload.sheets if s.subject.strip()) or "combined"
+    filename = build_export_filename(subjects_label, "", payload.class_value)
+    return StreamingResponse(
+        iter([xlsx]),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": _content_disposition(filename)},
+    )

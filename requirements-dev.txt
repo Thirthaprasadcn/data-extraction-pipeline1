@@ -1,0 +1,22 @@
+# =============================================================================
+# ODEE Content Extraction Pipeline — development & test dependencies
+# =============================================================================
+# Install alongside the runtime set:
+#   pip install -r requirements.txt -r requirements-dev.txt
+# =============================================================================
+
+# --- Testing ---
+pytest==8.2.2
+hypothesis==6.103.2        # property-based tests (P1–P12)
+httpx==0.28.1              # required by fastapi.testclient.TestClient
+
+# --- Database ---
+# Only the batch pipeline (Ingester/Upserter/Gate/Orphan Detector) talks to
+# Postgres. The deployed web app does not, so this stays out of the runtime
+# image. Required to run `pytest -m integration` and for the Phase 6 rollout.
+psycopg2-binary==2.9.10
+
+# --- Optional alternate LLM author ---
+# pipeline/llm_author.make_anthropic_author imports this lazily; the OpenAI
+# author is the default path and needs nothing here.
+anthropic==0.117.0

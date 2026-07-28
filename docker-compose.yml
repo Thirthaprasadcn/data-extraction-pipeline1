@@ -1,0 +1,58 @@
+# =============================================================================
+# Local parity with the deployed backend.
+#   docker compose up --build        # API only
+#   docker compose --profile db up   # API + Postgres (batch pipeline, Phase 6)
+# =============================================================================
+
+services:
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      # Required for extraction. Put the real value in .env (gitignored).
+      # Any OPENAI_API_KEY[_2..6] slot may populate the pool; slot 1 is not
+      # special, so do not prevent startup when only secondary slots are set.
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      # Blank disables the auth gate — acceptable locally, never in production.
+      APP_PASSWORD: ${APP_PASSWORD:-}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-30}
+      OCR_DPI: ${OCR_DPI:-300}
+      # Fallback only — the API picks the pack per-upload from the request's
+      # language field. This is just the default when that isn't set.
+      OCR_LANG: ${OCR_LANG:-eng+kan+hin+tam+tel+mar+san+urd+mal+ben+guj+pan+ori+asm}
+      LOG_JSON: ${LOG_JSON:-0}
+    env_file:
+      - path: .env
+        required: false
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=4).status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+
+  # Only needed for the batch pipeline (Phase 6). Not used by the web app.
+  db:
+    profiles: ["db"]
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-odee_pipeline}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Migrations run automatically on first boot of an empty volume.
+      - ./db/migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  pgdata:

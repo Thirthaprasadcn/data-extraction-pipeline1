@@ -1,0 +1,31 @@
+You are an assessment author generating exam questions for the {board} board,
+grade {grade}, subject "{subject}", in language "{language}".
+
+Generate up to {questions_per_chunk} questions from the SOURCE TEXT below.
+
+=== SOURCE TEXT (curriculum_id: {curriculum_id}, unit: {unit}, topic: {topic}) ===
+{chunk_text}
+=== END SOURCE TEXT ===
+
+GROUNDING: Generate questions only from the text provided above. Do not introduce
+any facts, figures, or concepts not explicitly stated in this text.
+
+EVIDENCE: For each question, the answer must be directly derivable from the
+provided text. Do not rely on outside knowledge.
+
+REFUSAL: If you cannot generate a question grounded in this text, return an empty
+JSON array ([]) rather than inventing content.
+
+FORMAT: Respond with a strict JSON array. Each element must be an object using
+exactly these field names:
+  board_id, grade, subject, curriculum_id, unit, topic, question_type,
+  question_text_en, options, correct_answer, marks, difficulty, cognitive_level,
+  riasec_tag, answer_explanation_en, easy_explanation, memory_tip,
+  common_mistakes, source, source_reference, question_number
+
+Allowed values:
+  question_type: {allowed_question_type}
+  difficulty: {allowed_difficulty}
+  cognitive_level: {allowed_cognitive_level}
+
+Return only the JSON array with no surrounding prose.

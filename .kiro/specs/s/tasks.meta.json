@@ -1,0 +1,65 @@
+{
+  "pbtResults": {
+    "2.1 Write property test for question_id determinism (P1)": {
+      "status": "passed",
+      "lastRunTimestamp": 1784608466033
+    }
+  },
+  "executionHistory": {
+    "1. Database schema — create all three tables with constraints and indexes": [
+      {
+        "executionId": "62c16662-8d4d-429b-b170-8be9c8036041",
+        "chatSessionId": "sess_2202d209-9396-4e64-b7ee-992527fb412c",
+        "timestamp": 1784605449284
+      },
+      {
+        "executionId": "62c16662-8d4d-429b-b170-8be9c8036041",
+        "chatSessionId": "sess_2202d209-9396-4e64-b7ee-992527fb412c",
+        "timestamp": 1784607996894
+      }
+    ],
+    "2. question_id derivation — implement and expose the deterministic SHA-256 function": [
+      {
+        "executionId": "a200eca8-aeb5-4950-b06c-524b2fb26046",
+        "chatSessionId": "sess_e4d39c0e-e24f-4a58-9be7-404b0e2a8c61",
+        "timestamp": 1784608048282
+      },
+      {
+        "executionId": "a200eca8-aeb5-4950-b06c-524b2fb26046",
+        "chatSessionId": "sess_e4d39c0e-e24f-4a58-9be7-404b0e2a8c61",
+        "timestamp": 1784608267450
+      }
+    ],
+    "2.1 Write property test for question_id determinism (P1)": [
+      {
+        "executionId": "b2e29df6-3bb0-416f-bbb1-8af352c079d1",
+        "chatSessionId": "sess_104bf8fd-6c17-49bd-984b-24b1bcd88540",
+        "timestamp": 1784608399061
+      },
+      {
+        "executionId": "b2e29df6-3bb0-416f-bbb1-8af352c079d1",
+        "chatSessionId": "sess_104bf8fd-6c17-49bd-984b-24b1bcd88540",
+        "timestamp": 1784608480810
+      }
+    ],
+    "3. Error Logger — implement the uniform write interface for all pipeline stages": [
+      {
+        "executionId": "6b230403-8e2d-49e2-b1db-ac674745ae40",
+        "chatSessionId": "sess_850484a4-b861-41af-a29c-f80400503269",
+        "timestamp": 1784609061862
+      },
+      {
+        "executionId": "6b230403-8e2d-49e2-b1db-ac674745ae40",
+        "chatSessionId": "sess_850484a4-b861-41af-a29c-f80400503269",
+        "timestamp": 1784610348356
+      }
+    ],
+    "4. Ingester — PDF ingestion, OCR fallback, ToC segmentation, curriculum mapping, and re-run replacement": [
+      {
+        "executionId": "2e2f7189-b066-486e-a142-b9ae228e1b46",
+        "chatSessionId": "sess_bac2cf62-aea0-44d5-8ef0-f33d941278ea",
+        "timestamp": 1784610826194
+      }
+    ]
+  }
+}

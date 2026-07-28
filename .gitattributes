@@ -1,0 +1,10 @@
+# Normalise line endings so the repo builds identically on Windows dev machines
+# and in the Linux deployment container.
+* text=auto eol=lf
+
+# Binary assets — never touch these.
+*.ico binary
+*.png binary
+*.jpg binary
+*.pdf binary
+*.xlsx binary

@@ -1,0 +1,35 @@
+# Environment
+.env
+*.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+dist/
+build/
+*.egg-info/
+
+# Pytest / Hypothesis
+.pytest_cache/
+.hypothesis/
+.ocr-data/
+
+# Node / Next.js (frontend/.gitignore also covers these)
+node_modules/
+.next/
+*.tsbuildinfo
+.vercel
+
+# IDE
+.vscode/
+.idea/
+.claude/settings.local.json
+
+# OS
+.DS_Store
+Thumbs.db
+.git.bak-createnextapp/

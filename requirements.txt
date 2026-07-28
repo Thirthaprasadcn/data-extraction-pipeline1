@@ -1,0 +1,33 @@
+# =============================================================================
+# ODEE Content Extraction Pipeline — runtime dependencies
+# =============================================================================
+# Everything the deployed web app (FastAPI backend + extraction pipeline) needs.
+# Development and test-only packages live in requirements-dev.txt.
+#
+#   pip install -r requirements.txt                     # production / container
+#   pip install -r requirements.txt -r requirements-dev.txt   # local dev
+# =============================================================================
+
+# --- Web API ---
+fastapi==0.139.2
+uvicorn[standard]==0.51.0
+python-multipart==0.0.32   # required by FastAPI for multipart/form-data uploads
+
+# --- PDF text-layer extraction ---
+pdfminer.six==20231228
+pypdf==4.3.1               # fast first-pass text + bookmark/outline extraction
+
+# --- OCR fallback (needs the tesseract + poppler binaries, see Dockerfile) ---
+pytesseract==0.3.13
+pdf2image==1.17.0
+
+# --- LLM client ---
+# openai<1.55.3 breaks with httpx>=0.28 ("unexpected keyword argument 'proxies'")
+openai==2.48.0
+
+# --- Excel export ---
+pandas==2.3.3
+openpyxl==3.1.5            # pandas' .xlsx writer engine
+
+# --- Environment variable loading ---
+python-dotenv==1.0.1

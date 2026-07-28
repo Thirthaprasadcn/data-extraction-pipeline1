@@ -1,0 +1,39 @@
+# Keep the build context small and the image free of dev-only material.
+
+# Version control
+.git
+.gitignore
+.gitattributes
+frontend/.git.bak-createnextapp
+
+# Frontend — deployed separately to Vercel, never part of the API image
+frontend/
+
+# Python virtualenv / caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.hypothesis/
+
+# Tests (the image runs the API, CI runs the tests)
+pipeline/test_*.py
+pipeline/pbt_strategies.py
+pipeline/_debug_pdf.py
+
+# Not needed at runtime
+db/
+eval/
+.kiro/
+.claude/
+*.md
+.env
+.env.*
+!.env.example
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
