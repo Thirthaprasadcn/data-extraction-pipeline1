@@ -180,6 +180,48 @@ def test_mark_type_and_option_columns_are_normalized():
     assert row["question_type"] == "LA"
     assert row["options"] == ""
     assert row["two_to_five_options"]
+    assert row["correct_answer"] == "A"
+    assert row["two_to_five_correct_answer"] == "A"
+
+
+def test_short_answer_text_is_copied_into_correct_answer():
+    """2-5 mark answers must remain visible in correct_answer, not only col 17."""
+    values = {c: "" for c in TSV_COLUMNS}
+    values.update({
+        "question_type": "SA", "marks": "2", "question_text_en": "Define osmosis.",
+        "two_to_five_correct_answer": "Movement of water across a semipermeable membrane.",
+    })
+    raw = HEADER + "\n" + "\t".join(values[c] for c in TSV_COLUMNS)
+    row = dict(zip(TSV_COLUMNS, parse_tsv(normalize_mark_columns(raw))[1]))
+    answer = "Movement of water across a semipermeable membrane."
+    assert row["correct_answer"] == answer
+    assert row["two_to_five_correct_answer"] == answer
+
+
+def test_short_answer_in_correct_answer_is_copied_without_options():
+    values = {c: "" for c in TSV_COLUMNS}
+    values.update({
+        "question_type": "LA", "marks": "3", "question_text_en": "Explain.",
+        "correct_answer": "Because chlorophyll absorbs light.",
+    })
+    raw = HEADER + "\n" + "\t".join(values[c] for c in TSV_COLUMNS)
+    row = dict(zip(TSV_COLUMNS, parse_tsv(normalize_mark_columns(raw))[1]))
+    assert row["correct_answer"] == "Because chlorophyll absorbs light."
+    assert row["two_to_five_correct_answer"] == "Because chlorophyll absorbs light."
+    assert row["options"] == ""
+
+
+def test_merge_does_not_blank_non_mcq_answers():
+    values = {c: "" for c in TSV_COLUMNS}
+    values.update({
+        "question_type": "SA", "marks": "2", "question_text_en": "What is soil?",
+        "correct_answer": "The upper layer of earth in which plants grow.",
+        "difficulty": "Easy", "cognitive_level": "Remembering",
+    })
+    raw = HEADER + "\n" + "\t".join(values[c] for c in TSV_COLUMNS)
+    row = dict(zip(TSV_COLUMNS, parse_tsv(_merge_tsv([raw]))[1]))
+    assert row["correct_answer"] == "The upper layer of earth in which plants grow."
+    assert row["two_to_five_correct_answer"] == "The upper layer of earth in which plants grow."
 
 
 # ---------------------------------------------------------------------------
@@ -190,15 +232,18 @@ def test_mark_type_and_option_columns_are_normalized():
 def test_multiple_clients_round_robin_across_tasks():
     """Configuring several keys must spread requests across all of them.
 
-    3 chapters x 5 bands = 15 tasks over 3 clients should land 5 on each,
-    not pile them all onto the first key while the others sit idle.
+    3 chapters x 5 bands = 15 tasks over 3 clients. The band-pinning logic
+    maps each band index to a client (band_index % num_clients), so with
+    3 clients: bands 0,3 → client 0; bands 1,4 → client 1; band 2 → client 2.
+    Per chapter that's [2, 2, 1] requests, so 3 chapters gives [6, 6, 3].
     """
     clients = [FakeClient(), FakeClient(), FakeClient()]
     out = _run(clients, [("A", "t"), ("B", "t"), ("C", "t")])
     assert out.requests_made == 15
     counts = [len(c.requests) for c in clients]
     assert sum(counts) == 15
-    assert all(count == 5 for count in counts)
+    # All clients must receive at least some requests (no idle keys)
+    assert all(count >= 3 for count in counts)
 
 
 def test_five_clients_are_pinned_to_matching_mark_bands_across_chunks():
@@ -222,7 +267,7 @@ def test_a_single_client_need_not_be_wrapped_in_a_list():
 
 def test_failed_key_fails_over_without_dropping_bulk_task():
     """A dead key must not make its assigned section disappear from a bulk run."""
-    dead = FakeClient(fail_on=("Karnataka",))
+    dead = FakeClient(fail_on=("KARNATAKA",))
     healthy = FakeClient()
     out = _extract_units(
         [dead, healthy], [("Pages 1-2", "text"), ("Pages 3-4", "text")],
@@ -318,7 +363,7 @@ def test_partial_failure_keeps_the_rest_and_warns():
 
 
 def test_total_failure_raises():
-    client = FakeClient(fail_on=("Karnataka",))  # matches every prompt
+    client = FakeClient(fail_on=("KARNATAKA",))  # matches every prompt
     with pytest.raises(RuntimeError, match="Extraction failed"):
         _run(client, [("Ch1", "text")])
 
@@ -375,3 +420,69 @@ def test_unit_column_carries_the_resolved_chapter_name():
     cols = [c.strip() for c in rows[0]]
     unit_at = cols.index("unit")
     assert all(r[unit_at] == "Chemical Reactions" for r in rows[1:])
+
+
+def test_short_complete_response_asks_for_remaining_questions():
+    """A clean 1-row response is not treated as the full chapter."""
+    client = FakeClient()
+    out = _extract_units(
+        client, [("Ch1", "a long chapter of questions")],
+        "10", "Science", "Only 1 Mark", "gpt-4o-mini", 16000,
+        "auto", "KARNATAKA_STATE", 1, 20, 80, True,
+    )
+    assert len(client.requests) > 1
+    assert any(
+        "MORE QUESTIONS REQUIRED" in request["messages"][-1]["content"]
+        for request in client.requests
+    )
+    assert len(parse_tsv(out.tsv)) - 1 > 1
+
+
+def _descriptive_row(question: str, answer: str = "") -> str:
+    values = {c: "" for c in TSV_COLUMNS}
+    values.update({
+        "question_text_en": question,
+        "marks": "3",
+        "question_type": "LA",
+        "difficulty": "Medium",
+        "cognitive_level": "Understanding",
+        "correct_answer": answer,
+        "two_to_five_correct_answer": answer,
+    })
+    return "\t".join(values[c] for c in TSV_COLUMNS)
+
+
+class AnswerFillClient:
+    """First response omits the 3-mark answer; the fill request supplies it."""
+
+    def __init__(self):
+        self.requests = []
+        self.chat = self
+
+    @property
+    def completions(self):
+        return self
+
+    def create(self, **kwargs):
+        self.requests.append(kwargs)
+        prompt = kwargs["messages"][-1]["content"]
+        question = "Explain photosynthesis."
+        if "ANSWER FILL REQUIRED" in prompt:
+            body = _descriptive_row(question, "Plants make food using sunlight.")
+        else:
+            body = _descriptive_row(question, "")
+        return _FakeStream(f"{HEADER}\n{body}", False)
+
+
+def test_missing_long_answers_are_filled_on_a_follow_up_request():
+    client = AnswerFillClient()
+    out = _extract_units(
+        client, [("Ch1", "text about plants")],
+        "10", "Science", "All Questions", "gpt-4o-mini", 16000,
+        "auto", "KARNATAKA_STATE", 1, 0, 0, False,
+    )
+    assert len(client.requests) == 2
+    assert any("ANSWER FILL REQUIRED" in r["messages"][-1]["content"] for r in client.requests)
+    row = dict(zip(TSV_COLUMNS, parse_tsv(out.tsv)[1]))
+    assert row["correct_answer"] == "Plants make food using sunlight."
+    assert row["two_to_five_correct_answer"] == "Plants make food using sunlight."

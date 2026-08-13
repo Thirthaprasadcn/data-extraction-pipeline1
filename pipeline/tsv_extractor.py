@@ -170,11 +170,10 @@ def _strip_code_fence(text: str) -> str:
 
 
 _SYSTEM = (
-    "You extract and structure educational content into STRICT TSV exactly "
-    "as instructed. Output ONLY the TSV (optionally in one code block), with "
-    "the header row first and one question per row. No commentary. Preserve "
-    "the source language and script of all questions and answers exactly — "
-    "never translate or transliterate them."
+    "You extract ALL educational content into STRICT TSV. "
+    "Output EVERY question found in the PDF — never stop early, never output just a sample. "
+    "Header row first, then ALL data rows. No commentary. "
+    "Preserve the source language and script exactly — never translate."
 )
 
 _SCRIPT_RANGES = {
@@ -244,13 +243,23 @@ _BAND_PLAN = {
 }
 
 
+_ANSWER_REQUIRED_DIRECTIVE = (
+    "ANSWER RULE (mandatory): every output row MUST include the printed answer. "
+    "1-mark MCQ: correct_answer is A/B/C/D. "
+    "2-mark, 3-mark, 4-mark, and 5-mark questions: copy the FULL printed answer "
+    "into BOTH correct_answer and two_to_five_correct_answer. "
+    "Match question numbers to any ANSWERS / Answer Key / Solutions section. "
+    "Never leave answers blank. Never skip long answers or essays."
+)
+
+
 def _band_directive(band: str) -> str:
     return (
         f"FOR THIS REQUEST: extract ONLY the {band} questions from the content "
         "above, following every rule already given. Other requests handle the "
         "other mark bands, so do NOT include any question of a different mark "
         "value. If the chapter has no questions of this mark value, output only "
-        "the header row."
+        f"the header row. {_ANSWER_REQUIRED_DIRECTIVE}"
     )
 
 
@@ -278,16 +287,12 @@ class CallResult(NamedTuple):
     completion_tokens: int = 0
 
 
-# How many follow-up requests a single band may make after being cut off.
-# Each one costs another pass over the chapter text, so this is a ceiling on
-# spend as much as on effort — but the loop already stops itself as soon as a
-# response adds no new questions (see the fan-out loop below), so raising this
-# mainly matters for genuinely question-dense chapters. At ~12-15 questions
-# per response, 4 continuations (5 requests) topped out around 60-75
-# questions per mark band even when a chapter had more to give; 12 gives a
-# dense band roughly 3x the runway before the ceiling itself becomes the
-# limiting factor.
-MAX_CONTINUATIONS = 12
+# How many follow-up requests a single section may make after a short or
+# truncated response. One response typically carries ~10-15 enriched rows, so
+# 6 continuations give a dense section enough runway to reach the 70-80
+# question target. The loop stops earlier as soon as a follow-up adds no new
+# questions.
+MAX_CONTINUATIONS = 6
 
 
 def _continuation_directive(already_captured: List[str]) -> str:
@@ -306,6 +311,24 @@ def _continuation_directive(already_captured: List[str]) -> str:
         "every rule already given. Do NOT repeat any question listed above. "
         "Output the header row followed by the remaining questions. If there "
         "are none left, output only the header row."
+    )
+
+
+def _more_questions_directive(already_captured: List[str]) -> str:
+    """Ask for remaining printed questions after the model stopped early.
+
+    Unlike :func:`_continuation_directive`, this is used when the previous
+    response finished cleanly (not truncated) but returned too few rows.
+    """
+    listed = "\n".join(f"- {q[:110]}" for q in already_captured)
+    return (
+        "MORE QUESTIONS REQUIRED.\n\n"
+        f"You returned only {len(already_captured)} questions and stopped early. "
+        "A chapter typically has 20-80 questions. Extract EVERY remaining "
+        "printed question from the PDF content that is not in this list. "
+        "Do NOT invent questions. Do NOT repeat any question listed below. "
+        "If none remain, output only the header row.\n\n"
+        f"{listed}"
     )
 
 
@@ -450,11 +473,6 @@ def _merge_tsv(parts: List[str]) -> str:
                 if len(row) == len(header):
                     merged.append([row[position] for position in positions])
                     accepted_rows += 1
-                elif len(row) >= len(header) - 2 and len(row) <= len(header) + 2:
-                    # Pad short rows or truncate slightly long ones
-                    padded = (list(row) + [""] * len(header))[:len(header)]
-                    merged.append([padded[position] for position in positions])
-                    accepted_rows += 1
             continue
 
         # Accept rows with exact canonical width even without a matching header
@@ -465,11 +483,6 @@ def _merge_tsv(parts: List[str]) -> str:
             width = len(TSV_COLUMNS)
             if len(row) == width:
                 merged.append(row)
-                accepted_rows += 1
-            elif len(row) >= width - 2 and len(row) <= width + 2:
-                # Pad short rows or truncate slightly long ones
-                padded = (list(row) + [""] * width)[:width]
-                merged.append(padded)
                 accepted_rows += 1
 
     import logging
@@ -482,28 +495,169 @@ def _merge_tsv(parts: List[str]) -> str:
             [len(r) for r in parse_tsv(parts[0])[1:3]] if parts and parse_tsv(parts[0]) else "N/A"
         )
 
+    # --- Field-level validation and auto-fix pass ---
+    # Validate each accepted row and fix minor issues (capitalization, marks,
+    # option placement). Drop rows that are unfixably shifted.
+    validated: List[List[str]] = [list(TSV_COLUMNS)]
+    for row in merged[1:]:  # skip header
+        fixed = _validate_and_fix_row(row)
+        if fixed is not None:
+            validated.append(fixed)
+
     buf = io.StringIO()
-    csv.writer(buf, delimiter="\t", quotechar='"', lineterminator="\n").writerows(merged)
+    csv.writer(buf, delimiter="\t", quotechar='"', lineterminator="\n").writerows(validated)
     return buf.getvalue().rstrip("\n")
 
 
 def _invalid_schema_rows(tsv_text: str) -> int:
-    """Count data rows that are too far from the 17-column contract."""
+    """Count data rows that violate the 17-column contract.
+
+    A row is invalid if:
+    - It does not have exactly 17 fields
+    - It has exactly 17 fields but fails field-level validation (column shift)
+    """
     rows = parse_tsv(tsv_text)
     if rows and rows[0] and rows[0][0].strip().lower() == "board_id":
         rows = rows[1:]
     width = len(TSV_COLUMNS)
-    # Allow ±2 columns tolerance (padding/truncation handled in merge)
-    return sum(len(row) < width - 2 or len(row) > width + 2 for row in rows)
+    invalid = 0
+    for row in rows:
+        if len(row) != width:
+            invalid += 1
+        elif _is_column_shifted(row):
+            invalid += 1
+    return invalid
+
+
+# Valid enum values for field-level validation (detect column shifts)
+_VALID_QUESTION_TYPES = {"MCQ", "SA", "LA", "VLA", "Essay"}
+_VALID_MARKS = {"1", "2", "3", "4", "5"}
+_VALID_DIFFICULTIES = {"Easy", "Medium", "Hard"}
+_VALID_COGNITIVE_LEVELS = {"Remembering", "Understanding", "Applying", "Analyzing"}
+
+
+def _is_column_shifted(row: List[str]) -> bool:
+    """Return True if a 17-field row has data in the wrong columns.
+
+    Checks that enum-constrained fields contain valid values. If marks,
+    question_type, or difficulty contain values that don't match any allowed
+    enum, the row is almost certainly shifted.
+    """
+    if len(row) != len(TSV_COLUMNS):
+        return False
+
+    # Column indices (0-based)
+    idx = {name: i for i, name in enumerate(TSV_COLUMNS)}
+
+    # marks (col 7) must be 1-5
+    marks_val = row[idx["marks"]].strip()
+    if marks_val and marks_val not in _VALID_MARKS:
+        # Could be a number like "1.0" — extract the integer part
+        import re as _re_local
+        m = _re_local.search(r"[1-5]", marks_val)
+        if not m:
+            return True
+
+    # question_type (col 5) must be one of the valid types
+    qtype = row[idx["question_type"]].strip()
+    if qtype and qtype not in _VALID_QUESTION_TYPES:
+        return True
+
+    # difficulty (col 8) must be one of the valid difficulties
+    diff = row[idx["difficulty"]].strip()
+    if diff and diff not in _VALID_DIFFICULTIES:
+        return True
+
+    # cognitive_level (col 9) must be one of the valid levels
+    cog = row[idx["cognitive_level"]].strip()
+    if cog and cog not in _VALID_COGNITIVE_LEVELS:
+        return True
+
+    # question_text_en (col 10) must not be empty — every row needs a question
+    question = row[idx["question_text_en"]].strip()
+    if not question:
+        return True
+
+    # question_from (col 6) should be "LBA" or empty, not a long string
+    qfrom = row[idx["question_from"]].strip()
+    if qfrom and len(qfrom) > 20:
+        return True
+
+    return False
+
+
+def _validate_and_fix_row(row: List[str]) -> Optional[List[str]]:
+    """Validate a single row and attempt to fix minor issues.
+
+    Returns the fixed row, or None if the row is unfixable (should be dropped).
+    Only drops rows when question_text_en is empty (no question = no value).
+    Other fields are fixed with best-effort defaults.
+    """
+    if len(row) != len(TSV_COLUMNS):
+        return None
+
+    idx = {name: i for i, name in enumerate(TSV_COLUMNS)}
+    row = list(row)  # make a mutable copy
+
+    # Ensure question_text_en is not empty — this is the only hard drop condition
+    if not row[idx["question_text_en"]].strip():
+        return None
+
+    # Fix marks: extract the digit 1-5
+    marks_val = row[idx["marks"]].strip()
+    if marks_val:
+        import re as _re_local
+        m = _re_local.search(r"[1-5]", marks_val)
+        if m:
+            row[idx["marks"]] = m.group(0)
+        # If no digit found, leave as-is (don't drop)
+
+    # Fix question_type based on marks (only if marks is valid)
+    marks = row[idx["marks"]].strip()
+    if marks in _VALID_MARKS:
+        expected_type = {"1": "MCQ", "2": "SA", "3": "LA", "4": "VLA", "5": "Essay"}[marks]
+        row[idx["question_type"]] = expected_type
+
+    # Fix difficulty capitalization (only fix case variants, don't override unknown)
+    diff = row[idx["difficulty"]].strip()
+    diff_map = {"easy": "Easy", "medium": "Medium", "hard": "Hard"}
+    if diff.lower() in diff_map:
+        row[idx["difficulty"]] = diff_map[diff.lower()]
+
+    # Fix cognitive level capitalization (only fix case variants, don't override unknown)
+    cog = row[idx["cognitive_level"]].strip()
+    cog_map = {
+        "remembering": "Remembering", "understanding": "Understanding",
+        "applying": "Applying", "analyzing": "Analyzing",
+    }
+    if cog.lower() in cog_map:
+        row[idx["cognitive_level"]] = cog_map[cog.lower()]
+
+    # Fix question_from
+    qfrom = row[idx["question_from"]].strip()
+    if not qfrom or qfrom.lower() in ("lba", ""):
+        row[idx["question_from"]] = "LBA"
+
+    _place_answer_columns(row, idx, marks)
+    return row
 
 
 def _schema_retry_directive() -> str:
     return (
-        "SCHEMA CORRECTION: your previous TSV contained a row with a missing or "
-        "extra field, which shifted data into the wrong columns. Regenerate the "
-        f"complete response. Every data row MUST contain exactly {len(TSV_COLUMNS)} "
-        "tab-separated fields in the header order. Empty fields still require "
-        "their tab separators. Output only the corrected TSV."
+        "SCHEMA CORRECTION: your previous TSV contained rows with incorrect "
+        "column counts or data in wrong columns. Regenerate the complete response.\n\n"
+        "RULES:\n"
+        f"- Every data row MUST contain exactly {len(TSV_COLUMNS)} tab-separated fields.\n"
+        "- Empty fields still require their tab separators.\n"
+        "- marks must be a single digit: 1, 2, 3, 4, or 5.\n"
+        "- question_type must be: MCQ, SA, LA, VLA, or Essay.\n"
+        "- difficulty must be: Easy, Medium, or Hard.\n"
+        "- cognitive_level must be: Remembering, Understanding, Applying, or Analyzing.\n"
+        "- question_text_en must never be empty.\n"
+        "- correct_answer must never be empty. For 2-5 mark questions also fill "
+        "two_to_five_correct_answer with the same full answer text.\n"
+        "- Count exactly 16 TAB characters per row.\n\n"
+        "Output only the corrected TSV."
     )
 
 
@@ -552,6 +706,176 @@ _ANSWER_COLUMN_PAIRS = (
 )
 
 _TYPE_BY_MARK = {"1": "MCQ", "2": "SA", "3": "LA", "4": "VLA", "5": "Essay"}
+_LETTER_ONLY_ANSWER = re.compile(r"^[A-Da-d]$")
+
+
+def _cell(row: List[str], idx: dict, name: str) -> str:
+    pos = idx.get(name)
+    if pos is None or pos >= len(row):
+        return ""
+    return (row[pos] or "").strip()
+
+
+def _is_blank_answer(value: str) -> bool:
+    return (value or "").strip().lower() in _EMPTY_PLACEHOLDERS
+
+
+def _place_answer_columns(row: List[str], idx: dict, marks: str) -> None:
+    """Keep the printed answer visible for every mark value.
+
+    1-mark answers live in options/correct_answer. 2-5 mark answers live in
+    two_to_five_* AND are copied into correct_answer so the main answer column
+    is never empty for SA/LA/VLA/Essay rows.
+    """
+    if "correct_answer" not in idx or "two_to_five_correct_answer" not in idx:
+        return
+    ca = _cell(row, idx, "correct_answer")
+    ttf = _cell(row, idx, "two_to_five_correct_answer")
+    options = _cell(row, idx, "options")
+    ttf_options = _cell(row, idx, "two_to_five_options")
+
+    if marks == "1":
+        if not options and ttf_options:
+            row[idx["options"]] = row[idx["two_to_five_options"]]
+            if _is_blank_answer(ca) and ttf:
+                row[idx["correct_answer"]] = row[idx["two_to_five_correct_answer"]]
+            row[idx["two_to_five_options"]] = ""
+            row[idx["two_to_five_correct_answer"]] = ""
+        elif _is_blank_answer(ca) and ttf:
+            row[idx["correct_answer"]] = row[idx["two_to_five_correct_answer"]]
+            row[idx["two_to_five_correct_answer"]] = ""
+        return
+
+    if marks not in ("2", "3", "4", "5"):
+        return
+
+    if options and not ttf_options:
+        row[idx["two_to_five_options"]] = row[idx["options"]]
+        row[idx["options"]] = ""
+    if _is_blank_answer(ttf) and not _is_blank_answer(ca):
+        row[idx["two_to_five_correct_answer"]] = row[idx["correct_answer"]]
+    elif _is_blank_answer(ca) and not _is_blank_answer(ttf):
+        row[idx["correct_answer"]] = row[idx["two_to_five_correct_answer"]]
+
+
+def _question_identity(text: str) -> str:
+    return re.sub(r"\s+", " ", text or "").strip().casefold()
+
+
+def _row_missing_descriptive_answer(row: List[str], idx: dict) -> bool:
+    """True when a 2-5 mark question has no usable written answer."""
+    marks_val = _cell(row, idx, "marks")
+    match = re.search(r"[1-5]", marks_val)
+    qtype = _cell(row, idx, "question_type").upper()
+    descriptive = qtype in {"SA", "LA", "VLA", "ESSAY"} or (
+        bool(match) and match.group(0) != "1"
+    )
+    if not descriptive:
+        return False
+    ca = _cell(row, idx, "correct_answer")
+    ttf = _cell(row, idx, "two_to_five_correct_answer")
+    opts = _cell(row, idx, "two_to_five_options") or _cell(row, idx, "options")
+    text = ttf if not _is_blank_answer(ttf) else ca
+    if _is_blank_answer(text):
+        return True
+    return bool(_LETTER_ONLY_ANSWER.match(text) and not opts)
+
+
+def _questions_missing_descriptive_answers(tsv_text: str) -> List[str]:
+    rows = parse_tsv(tsv_text)
+    if not rows:
+        return []
+    header = [c.strip() for c in rows[0]]
+    has_header = bool(header) and header[0].lower() == "board_id"
+    cols = header if has_header else list(TSV_COLUMNS)
+    body = rows[1:] if has_header else rows
+    idx = {c.strip().lower(): i for i, c in enumerate(cols)}
+    q_pos = idx.get("question_text_en")
+    if q_pos is None:
+        return []
+    missing = []
+    for row in body:
+        if len(row) <= q_pos:
+            continue
+        if _row_missing_descriptive_answer(row, idx) and row[q_pos].strip():
+            missing.append(row[q_pos].strip())
+    return missing
+
+
+def _answer_fill_directive(missing_questions: List[str]) -> str:
+    listed = "\n".join(f"- {q[:160]}" for q in missing_questions)
+    return (
+        "ANSWER FILL REQUIRED. These 2-5 mark questions were extracted without "
+        "their printed answers. Look in the PDF content, especially any ANSWERS / "
+        "Answer Key / Solutions section, and copy each answer WORD-FOR-WORD.\n\n"
+        "Output a complete 17-column TSV containing ONLY these questions. Fill "
+        "BOTH correct_answer and two_to_five_correct_answer with the full answer "
+        "text. Do not summarise. Do not leave answers blank.\n\n"
+        f"{listed}"
+    )
+
+
+def _overlay_answers(base_tsv: str, fill_tsv: str) -> str:
+    """Copy filled answers onto matching questions without dropping any row."""
+    fill_rows = parse_tsv(fill_tsv)
+    if not fill_rows:
+        return base_tsv
+    fill_header = [c.strip() for c in fill_rows[0]]
+    fill_has_header = bool(fill_header) and fill_header[0].lower() == "board_id"
+    fill_cols = fill_header if fill_has_header else list(TSV_COLUMNS)
+    fill_body = fill_rows[1:] if fill_has_header else fill_rows
+    fill_idx = {c.strip().lower(): i for i, c in enumerate(fill_cols)}
+    q_fill = fill_idx.get("question_text_en")
+    if q_fill is None:
+        return base_tsv
+
+    by_id = {}
+    for row in fill_body:
+        if len(row) <= q_fill:
+            continue
+        identity = _question_identity(row[q_fill])
+        if identity and not _row_missing_descriptive_answer(row, fill_idx):
+            by_id[identity] = row
+    if not by_id:
+        return base_tsv
+
+    base_rows = parse_tsv(base_tsv)
+    if not base_rows:
+        return base_tsv
+    header = [c.strip() for c in base_rows[0]]
+    has_header = bool(header) and header[0].lower() == "board_id"
+    cols = header if has_header else list(TSV_COLUMNS)
+    body = base_rows[1:] if has_header else base_rows
+    idx = {c.strip().lower(): i for i, c in enumerate(cols)}
+    q_pos = idx.get("question_text_en")
+    if q_pos is None:
+        return base_tsv
+
+    answer_fields = (
+        "correct_answer", "two_to_five_correct_answer",
+        "options", "two_to_five_options",
+    )
+    out = [list(cols)]
+    for row in body:
+        padded = list(row)
+        if len(padded) > q_pos and _row_missing_descriptive_answer(padded, idx):
+            incoming = by_id.get(_question_identity(padded[q_pos]))
+            if incoming is not None:
+                for field in answer_fields:
+                    src = fill_idx.get(field)
+                    dst = idx.get(field)
+                    if src is None or dst is None or src >= len(incoming):
+                        continue
+                    value = incoming[src]
+                    if dst >= len(padded):
+                        padded.extend([""] * (dst - len(padded) + 1))
+                    if not _is_blank_answer(value):
+                        padded[dst] = value
+        out.append(padded)
+
+    buf = io.StringIO()
+    csv.writer(buf, delimiter="\t", quotechar='"', lineterminator="\n").writerows(out)
+    return buf.getvalue().rstrip("\n")
 
 
 def normalize_mark_columns(tsv_text: str) -> str:
@@ -573,16 +897,7 @@ def normalize_mark_columns(tsv_text: str) -> str:
             mark = match.group(0)
             row[index["marks"]] = mark
             row[index["question_type"]] = _TYPE_BY_MARK[mark]
-            if mark == "1" and not row[index["options"]] and row[index["two_to_five_options"]]:
-                row[index["options"]] = row[index["two_to_five_options"]]
-                row[index["correct_answer"]] = row[index["two_to_five_correct_answer"]]
-                row[index["two_to_five_options"]] = ""
-                row[index["two_to_five_correct_answer"]] = ""
-            elif mark != "1" and not row[index["two_to_five_options"]] and row[index["options"]]:
-                row[index["two_to_five_options"]] = row[index["options"]]
-                row[index["two_to_five_correct_answer"]] = row[index["correct_answer"]]
-                row[index["options"]] = ""
-                row[index["correct_answer"]] = ""
+            _place_answer_columns(row, index, mark)
         out.append(row)
     buf = io.StringIO()
     csv.writer(buf, delimiter="\t", quotechar='"', lineterminator="\n").writerows(out)
@@ -882,6 +1197,10 @@ def _extract_units(
         max(5, (max_questions + len(tasks) - 1) // len(tasks))
         if generate_from_content and max_questions > 0 and tasks else 0
     )
+    per_section_min = (
+        max(8, (min_questions + len(tasks) - 1) // len(tasks))
+        if min_questions > 0 and tasks else 0
+    )
 
     def _one(client, name: str, text: str, band: Optional[str],
              evt: Optional[threading.Event] = None) -> tuple:
@@ -914,6 +1233,8 @@ def _extract_units(
             base = f"{base}\n\n{_band_directive(band)}"
         elif generate_from_content:
             base = f"{base}\n\n{_generation_directive(per_section_target, question_selection)}"
+        else:
+            base = f"{base}\n\n{_ANSWER_REQUIRED_DIRECTIVE}"
 
         label = f"{name}{f' [{band}]' if band else ''}"
         collected: List[str] = []
@@ -948,7 +1269,7 @@ def _extract_units(
             malformed_rows += script_rejections
             if invalid:
                 # Preserve every valid row but never allow a ragged row to
-                # shift Kannada text/options into neighboring columns.
+                # shift question text/options into neighboring columns.
                 piece = _merge_tsv([piece])
             new_questions = _question_texts(piece)
             unique_new = []
@@ -960,21 +1281,40 @@ def _extract_units(
             new_questions = unique_new
             if not new_questions and attempt > 0:
                 break  # nothing further to gain; stop paying for empty rounds
+            if not new_questions and attempt == 0 and not truncated:
+                break  # empty section — do not spend continuations on it
 
             collected.append(piece)
             captured.extend(new_questions)
 
             generation_shortfall = generate_from_content and len(captured) < per_section_target
-            if not truncated and not generation_shortfall:
+            extraction_shortfall = (
+                not generate_from_content
+                and per_section_min > 0
+                and len(captured) < per_section_min
+            )
+            if not truncated and not generation_shortfall and not extraction_shortfall:
                 break
             if attempt == MAX_CONTINUATIONS:
                 break
             if generation_shortfall:
                 prompt = f"{base}\n\n{_generation_continuation_directive(captured, per_section_target)}"
+            elif extraction_shortfall and not truncated:
+                prompt = f"{base}\n\n{_more_questions_directive(captured)}"
             else:
                 prompt = f"{base}\n\n{_continuation_directive(captured)}"
 
         merged = _merge_tsv(collected) if len(collected) > 1 else (collected[0] if collected else "")
+        missing_answers = _questions_missing_descriptive_answers(merged)
+        if missing_answers:
+            fill = _stream_call(
+                client, model, max_tokens,
+                f"{base}\n\n{_answer_fill_directive(missing_answers)}",
+            )
+            tokens[0] += fill.prompt_tokens
+            tokens[1] += fill.completion_tokens
+            merged = _overlay_answers(merged, fill.text)
+            merged = _merge_tsv([merged])
         # Stamp each unit with its own name so that, once everything is merged,
         # every row still says which chapter it came from.
         stamped = stamp_known_columns(
@@ -1134,7 +1474,13 @@ def _extract_units(
 
 
 def _deduplicate_and_limit(tsv_text: str, maximum: int) -> str:
-    """Keep unique questions in source order and enforce the per-PDF maximum."""
+    """Keep unique questions in source order and enforce the per-PDF maximum.
+
+    Uses two dedup strategies:
+    1. Exact match (after whitespace normalization + casefolding)
+    2. Prefix match (first 80 chars after stripping question numbers/prefixes)
+       to catch the same question re-extracted with slight formatting differences.
+    """
     rows = parse_tsv(tsv_text)
     if not rows:
         return tsv_text
@@ -1144,14 +1490,26 @@ def _deduplicate_and_limit(tsv_text: str, maximum: int) -> str:
     except ValueError:
         return tsv_text
 
-    kept, seen = [], set()
+    # Strip common question prefixes: "1.", "1)", "Q1.", "Q.1", "a)", etc.
+    _prefix_re = re.compile(r"^(?:q\.?\s*)?(?:\d+|[a-z])\s*[.):\-]\s*", re.IGNORECASE)
+
+    kept, seen_exact, seen_prefix = [], set(), set()
     for row in rows[1:]:
         if len(row) <= question_at:
             continue
         identity = re.sub(r"\s+", " ", row[question_at]).strip().casefold()
-        if not identity or identity in seen:
+        if not identity or identity in seen_exact:
             continue
-        seen.add(identity)
+
+        # Also check prefix-based dedup (first 80 chars after stripping numbering)
+        stripped = _prefix_re.sub("", identity).strip()
+        prefix_key = stripped[:80]
+        if prefix_key and prefix_key in seen_prefix:
+            continue
+
+        seen_exact.add(identity)
+        if prefix_key:
+            seen_prefix.add(prefix_key)
         kept.append(row)
         if maximum > 0 and len(kept) >= maximum:
             break
@@ -1181,7 +1539,7 @@ def _generation_directive(target: int, selection: str = "All Questions") -> str:
         f"Use this balanced mark quota: {quota_text}. Include every selected mark band "
         f"({band_text}); do not turn the whole section into 1-mark MCQs unless MCQs "
         "were explicitly selected. Apply the required "
-        "question_type mapping and put 2-5 mark answers only in two_to_five_options / "
+        "question_type mapping and put 2-5 mark answers in BOTH correct_answer and "
         "two_to_five_correct_answer. "
         "Derive every answer strictly from facts stated in the section; never introduce "
         "outside facts. Mix the selected mark values where the material supports them. "
@@ -1221,11 +1579,338 @@ def _resolve_keys(api_key: str, api_keys: Optional[List[str]]) -> List[str]:
     return keys
 
 
-def _build_clients(keys: List[str], provider: str = "openai") -> List:
-    """Build OpenAI clients for the configured API keys."""
+def _build_clients(
+    keys: List[str],
+    provider: str = "openai",
+    anthropic_keys: Optional[List[str]] = None,
+    azure_config: Optional[dict] = None,
+) -> List:
+    """Build LLM clients for the configured API keys.
+
+    When provider is "azure", builds Azure clients directly (fastest path).
+    When provider is "openai", builds OpenAI clients with Azure/Anthropic fallback.
+
+    Fallback chain (openai mode): OpenAI → Azure OpenAI → Anthropic Claude.
+
+    Args:
+        keys:            API keys for the primary provider.
+        provider:        "openai" (default) or "azure" (direct Azure, no fallback).
+        anthropic_keys:  Optional Anthropic API keys for fallback (last resort).
+        azure_config:    Optional Azure OpenAI config dict.
+
+    Returns:
+        A list of client objects compatible with ``client.chat.completions.create(...)``.
+    """
     import openai  # lazy import
 
-    return [openai.OpenAI(api_key=k, timeout=600.0, max_retries=2) for k in keys]
+    # --- AZURE DIRECT MODE (fastest — no fallback overhead) ---
+    if provider == "azure" and azure_config:
+        azure_client = _build_azure_client(azure_config)
+        if azure_client:
+            # Return multiple copies so round-robin concurrency works
+            return [azure_client] * max(len(keys), 5)
+        # Azure config invalid, fall through to OpenAI
+
+    # --- OPENAI MODE (with optional fallback chain) ---
+    openai_clients = [
+        openai.OpenAI(
+            api_key=k,
+            base_url="https://api.openai.com/v1",
+            timeout=600.0,
+            max_retries=2,
+        )
+        for k in keys
+    ]
+
+    # Build Azure OpenAI fallback client (single shared instance)
+    azure_client = _build_azure_client(azure_config)
+
+    # Build Anthropic fallback clients
+    anthropic_clients = _build_anthropic_clients(anthropic_keys) if anthropic_keys else []
+
+    # No fallbacks configured — return plain OpenAI clients
+    if not azure_client and not anthropic_clients:
+        return openai_clients
+
+    # Build the fallback chain: Azure first, then Anthropic
+    if azure_client and anthropic_clients:
+        fallback = _FallbackClient(
+            primary=azure_client,
+            fallback=anthropic_clients[0],
+        )
+    elif azure_client:
+        fallback = azure_client
+    else:
+        fallback = anthropic_clients[0]
+
+    # Pair each OpenAI client with the fallback chain
+    return [
+        _FallbackClient(primary=oc, fallback=fallback)
+        for oc in openai_clients
+    ]
+
+
+def _build_azure_client(config: Optional[dict]) -> Optional[object]:
+    """Build an Azure OpenAI client from config.
+
+    Supports both:
+    - Standard Azure OpenAI (*.openai.azure.com) — uses AzureOpenAI client
+    - Azure AI Foundry (*.services.ai.azure.com) — uses standard OpenAI client
+      with base_url pointed at the Foundry's OpenAI-compatible endpoint
+
+    Args:
+        config: Dict with api_key, endpoint, deployment, and optionally api_version.
+
+    Returns:
+        A client instance, or None if config is missing/incomplete.
+    """
+    if not config:
+        return None
+
+    api_key = (config.get("api_key") or "").strip()
+    endpoint = (config.get("endpoint") or "").strip().rstrip("/")
+    deployment = (config.get("deployment") or "").strip()
+    api_version = (config.get("api_version") or "2024-10-21").strip()
+
+    if not api_key or not endpoint:
+        return None
+
+    import openai  # lazy import
+
+    # Azure AI Foundry uses a different URL pattern and the standard OpenAI
+    # client with a custom base_url, not the AzureOpenAI client.
+    if ".services.ai.azure.com" in endpoint:
+        base_url = f"{endpoint}/openai/v1"
+        raw_client = openai.OpenAI(
+            api_key=api_key,
+            base_url=base_url,
+            timeout=600.0,
+            max_retries=2,
+        )
+        # Wrap to override the model name with the deployment name
+        return _AzureModelOverrideClient(raw_client, deployment) if deployment else raw_client
+
+    # Standard Azure OpenAI (*.openai.azure.com)
+    raw_client = openai.AzureOpenAI(
+        api_key=api_key,
+        azure_endpoint=endpoint,
+        api_version=api_version,
+        azure_deployment=deployment or None,
+        timeout=600.0,
+        max_retries=2,
+    )
+    return raw_client
+
+
+class _AzureModelOverrideClient:
+    """Wraps an Azure/Foundry client to always use the configured deployment name.
+
+    When used as a fallback, the caller passes model='gpt-4o-mini' (intended for
+    OpenAI), but Azure needs the deployment name (e.g. 'DeepSeek-V4-Pro').
+    This wrapper transparently substitutes the model in every request.
+    """
+
+    def __init__(self, client, deployment: str):
+        self._client = client
+        self._deployment = deployment
+        self.chat = self._Chat(client, deployment)
+
+    class _Chat:
+        def __init__(self, client, deployment: str):
+            self._client = client
+            self._deployment = deployment
+            self.completions = self._Completions(client, deployment)
+
+        class _Completions:
+            def __init__(self, client, deployment: str):
+                self._client = client
+                self._deployment = deployment
+
+            def create(self, **kwargs):
+                """Override model with the Azure deployment name."""
+                kwargs["model"] = self._deployment
+                return self._client.chat.completions.create(**kwargs)
+
+
+def _build_anthropic_clients(keys: List[str]) -> List:
+    """Build Anthropic client wrappers that expose the OpenAI-compatible interface.
+
+    Each wrapper adapts the Anthropic Messages API to the
+    ``client.chat.completions.create(...)`` interface that ``_stream_call`` expects.
+    """
+    try:
+        import anthropic  # lazy import
+    except ImportError:
+        return []
+
+    return [_AnthropicAdapter(anthropic.Anthropic(api_key=k, timeout=600.0)) for k in keys if k]
+
+
+class _AnthropicAdapter:
+    """Wraps an Anthropic client to look like an OpenAI client for _stream_call.
+
+    Exposes ``self.chat.completions.create(...)`` that internally calls the
+    Anthropic Messages API and yields OpenAI-shaped streaming chunks.
+    """
+
+    def __init__(self, client):
+        self._client = client
+        self.chat = self._Chat(client)
+
+    class _Chat:
+        def __init__(self, client):
+            self._client = client
+            self.completions = self._Completions(client)
+
+        class _Completions:
+            def __init__(self, client):
+                self._client = client
+
+            def create(self, **kwargs):
+                """Translate OpenAI kwargs to Anthropic and stream back."""
+                import anthropic
+
+                messages = kwargs.get("messages", [])
+                system_content = ""
+                user_messages = []
+                for msg in messages:
+                    if msg["role"] == "system":
+                        system_content = msg["content"]
+                    else:
+                        user_messages.append(msg)
+
+                model = kwargs.get("model", "claude-sonnet-4-20250514")
+                # Map OpenAI model names to Claude equivalents
+                if model.startswith("gpt-"):
+                    model = "claude-sonnet-4-20250514"
+
+                max_tokens = kwargs.get("max_completion_tokens") or kwargs.get("max_tokens") or 8192
+                temperature = kwargs.get("temperature", 0.0)
+
+                stream = kwargs.get("stream", False)
+
+                if stream:
+                    return self._stream_response(
+                        system_content, user_messages, model, max_tokens, temperature
+                    )
+                else:
+                    return self._sync_response(
+                        system_content, user_messages, model, max_tokens, temperature
+                    )
+
+            def _stream_response(self, system, messages, model, max_tokens, temperature):
+                """Yield OpenAI-shaped chunk objects from an Anthropic stream."""
+                from types import SimpleNamespace
+
+                with self._client.messages.stream(
+                    model=model,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    system=system,
+                    messages=messages,
+                ) as stream:
+                    for text in stream.text_stream:
+                        # Yield an OpenAI-compatible chunk
+                        chunk = SimpleNamespace(
+                            choices=[SimpleNamespace(
+                                delta=SimpleNamespace(content=text),
+                                finish_reason=None,
+                            )],
+                            usage=None,
+                        )
+                        yield chunk
+
+                    # Final chunk with finish reason and usage
+                    final_message = stream.get_final_message()
+                    finish_reason = "stop"
+                    if final_message.stop_reason == "max_tokens":
+                        finish_reason = "length"
+
+                    usage_obj = SimpleNamespace(
+                        prompt_tokens=final_message.usage.input_tokens,
+                        completion_tokens=final_message.usage.output_tokens,
+                    )
+                    yield SimpleNamespace(
+                        choices=[SimpleNamespace(
+                            delta=SimpleNamespace(content=None),
+                            finish_reason=finish_reason,
+                        )],
+                        usage=usage_obj,
+                    )
+
+            def _sync_response(self, system, messages, model, max_tokens, temperature):
+                """Non-streaming response for simple calls."""
+                from types import SimpleNamespace
+
+                response = self._client.messages.create(
+                    model=model,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    system=system,
+                    messages=messages,
+                )
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(
+                        message=SimpleNamespace(content=response.content[0].text),
+                        finish_reason="stop" if response.stop_reason == "end_turn" else "length",
+                    )],
+                    usage=SimpleNamespace(
+                        prompt_tokens=response.usage.input_tokens,
+                        completion_tokens=response.usage.output_tokens,
+                    ),
+                )
+
+
+class _FallbackClient:
+    """A client that tries the primary first, falling back to the next in chain.
+
+    Exposes the same ``client.chat.completions.create(...)`` interface.
+    Fallback chain: OpenAI → Azure OpenAI → Anthropic Claude.
+    Fallback triggers on: rate limits (429), server errors (500+), timeouts.
+    """
+
+    def __init__(self, primary, fallback):
+        self._primary = primary
+        self._fallback = fallback
+        self.chat = self._Chat(primary, fallback)
+
+    class _Chat:
+        def __init__(self, primary, fallback):
+            self._primary = primary
+            self._fallback = fallback
+            self.completions = self._Completions(primary, fallback)
+
+        class _Completions:
+            def __init__(self, primary, fallback):
+                self._primary = primary
+                self._fallback = fallback
+
+            def create(self, **kwargs):
+                """Try primary first; on transient failure, fall back to next provider."""
+                import openai
+                import logging
+
+                logger = logging.getLogger("odee.api")
+
+                try:
+                    return self._primary.chat.completions.create(**kwargs)
+                except (openai.RateLimitError, openai.APIConnectionError,
+                        openai.InternalServerError) as exc:
+                    logger.warning(
+                        "Primary LLM request failed (%s: %s), falling back to next provider",
+                        type(exc).__name__, str(exc)[:200],
+                    )
+                    return self._fallback.chat.completions.create(**kwargs)
+                except openai.APIStatusError as exc:
+                    # Fall back on: 404 (deployment/model not found), 429 (rate limit),
+                    # 500+ (server errors), 502/503/504 (gateway issues)
+                    if exc.status_code in (404, 429) or exc.status_code >= 500:
+                        logger.warning(
+                            "Primary LLM error (HTTP %d: %s), falling back to next provider",
+                            exc.status_code, str(exc)[:200],
+                        )
+                        return self._fallback.chat.completions.create(**kwargs)
+                    raise
 
 
 def extract_tsv(
@@ -1244,6 +1929,8 @@ def extract_tsv(
     min_questions: int = 70,
     max_questions: int = 80,
     provider: str = "openai",
+    anthropic_keys: Optional[List[str]] = None,
+    azure_config: Optional[dict] = None,
 ) -> TsvExtraction:
     """Extract a single chapter, fanning out one request per mark band.
 
@@ -1251,7 +1938,8 @@ def extract_tsv(
     one client per key — each key carries its own rate limit, so several keys
     process bands in parallel that one key would have to queue.
 
-    *provider* selects the LLM backend: "openai" (default).
+    *anthropic_keys*, when given, enables automatic fallback to Anthropic Claude
+    when OpenAI requests fail (rate limit, timeout, server error).
 
     Raises:
         RuntimeError: if no api_key/api_keys is provided.
@@ -1268,7 +1956,7 @@ def extract_tsv(
             "that chapter's questions and answers."
         )
 
-    clients = _build_clients(keys, provider=provider)
+    clients = _build_clients(keys, provider=provider, anthropic_keys=anthropic_keys, azure_config=azure_config)
     return _extract_units(
         clients, [(chapter_name, pdf_text)], class_value, subject, question_selection,
         model, max_tokens, language, board_id, max_concurrency,
@@ -1293,6 +1981,8 @@ def extract_tsv_chapterwise(
     min_questions: int = 70,
     max_questions: int = 80,
     provider: str = "openai",
+    anthropic_keys: Optional[List[str]] = None,
+    azure_config: Optional[dict] = None,
 ) -> TsvExtraction:
     """Extract chapter-by-chapter, with a per-mark-band fan-out inside each.
 
@@ -1305,6 +1995,8 @@ def extract_tsv_chapterwise(
     across one client per key, so a multi-chapter textbook processes
     roughly as many times faster as there are keys, instead of queuing every
     request behind a single account's rate limit.
+
+    *anthropic_keys*, when given, enables automatic fallback to Anthropic Claude.
 
     Args:
         chapter_name: What the user typed in the form. Used when the PDF gives
@@ -1324,7 +2016,7 @@ def extract_tsv_chapterwise(
         for name, text in chapters
     ]
 
-    clients = _build_clients(keys, provider=provider)
+    clients = _build_clients(keys, provider=provider, anthropic_keys=anthropic_keys, azure_config=azure_config)
     return _extract_units(
         clients, units, class_value, subject, question_selection,
         model, max_tokens, language, board_id, max_concurrency,
@@ -1346,15 +2038,19 @@ def extract_tsv_sectionwise(
     min_questions: int = 70,
     max_questions: int = 80,
     provider: str = "openai",
+    anthropic_keys: Optional[List[str]] = None,
+    azure_config: Optional[dict] = None,
 ) -> TsvExtraction:
     """Extract independent PDF page/text sections across the full key pool.
 
     Unlike mark-band fan-out, each section asks for every selected question in
     that part of the PDF. Sections are assigned round-robin to the configured
     keys, merged in source order, deduplicated, and capped once per PDF.
+
+    *anthropic_keys*, when given, enables automatic fallback to Anthropic Claude.
     """
     keys = _resolve_keys("", api_keys)
-    clients = _build_clients(keys, provider=provider)
+    clients = _build_clients(keys, provider=provider, anthropic_keys=anthropic_keys, azure_config=azure_config)
     named_sections = [
         (f"{chapter_name} - {label}" if chapter_name.strip() else label, text)
         for label, text in sections if text and text.strip()

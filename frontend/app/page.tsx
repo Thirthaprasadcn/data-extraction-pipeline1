@@ -627,7 +627,12 @@ function TsvMode({ cfg }: { cfg: Cfg | null }) {
           {cfg && !cfg.server_key_configured && (
             <p className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300">
               The server has no API key configured, so extraction will
-              fail. Set <code>OPENAI_API_KEY</code> in the backend .env file.
+              fail. Set <code>OPENAI_API_KEY</code> or <code>AZURE_OPENAI_API_KEY</code> in the backend .env file.
+            </p>
+          )}
+          {cfg && cfg.llm_provider === "azure" && (
+            <p className="rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300">
+              Using Azure OpenAI as the extraction provider.
             </p>
           )}
           {cfg && (cfg.server_key_count ?? 0) > 1 && (

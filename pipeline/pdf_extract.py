@@ -105,6 +105,57 @@ def extract_pdf_text(pdf_path: str, ocr_fn=None, language: str = "auto") -> str:
     return _default_ocr_fn(pdf_path, lang=_tesseract_lang(language))
 
 
+import re as _re
+
+# Patterns that indicate the start of an "Answers" section in educational PDFs.
+# Matches headings like "Answers", "ANSWERS", "Answer Key", "Solutions",
+# "II. Answers", "उत्तर", "ಉತ್ತರಗಳು" at the start of a line.
+# Does NOT match "Answer the following" (that's a question heading).
+_ANSWER_SECTION_RE = _re.compile(
+    r"^\s*(?:(?:[IVX]+|\d+)\s*[.)\:\-]\s*)?"
+    r"(?:answers?(?:\s+key)?|answer\s*key|solutions?|"
+    r"उत्तर(?:माला)?|ಉತ್ತರಗಳು|ಉತ್ತರ|"
+    r"விடைகள்|సమాధానాలు|उत्तरे)"
+    r"(?:\s+(?:section|key))?"
+    r"\s*[:.\-]?\s*$",
+    _re.IGNORECASE | _re.MULTILINE,
+)
+
+# Patterns that indicate question boundaries (for detecting Q&A structure)
+_QUESTION_MARKER_RE = _re.compile(
+    r"(?:^|\n)\s*(?:Q\.?\s*\d+|q\.?\s*\d+|\d+\s*[.)]\s|"
+    r"(?:I|II|III|IV|V|VI|VII|VIII|IX|X)\s*[.)]\s)",
+    _re.MULTILINE,
+)
+
+
+def _find_answer_section_start(text: str) -> Optional[int]:
+    """Return the character offset where an 'Answers' section begins, or None.
+
+    This identifies the boundary between questions and answers in PDFs that
+    have them in separate sections (common in LBA/question papers). Prefers
+    the last heading that still leaves a substantial question block before it,
+    so a table-of-contents 'Answers' line is ignored.
+    """
+    matches = list(_ANSWER_SECTION_RE.finditer(text or ""))
+    if not matches:
+        return None
+    for match in reversed(matches):
+        if match.start() >= 200 and (len(text) - match.start()) >= 80:
+            return match.start()
+    last = matches[-1]
+    if last.start() >= 40:
+        return last.start()
+    return None
+
+
+def _has_qa_structure(text: str) -> bool:
+    """Return True if the text has both questions and an answer section."""
+    has_questions = len(_QUESTION_MARKER_RE.findall(text)) >= 2
+    has_answers = _ANSWER_SECTION_RE.search(text) is not None
+    return has_questions and has_answers
+
+
 def split_pdf_into_sections(
     pdf_path: str,
     fallback_text: str,
@@ -119,6 +170,12 @@ def split_pdf_into_sections(
     while never exceeding ``max_pages``. Oversized ranges are split again by
     character count. For scanned PDFs, whose OCR fallback currently returns
     one text stream, equivalent balanced text windows are used.
+
+    Q&A AWARENESS: When the PDF has a clear question section followed by an
+    answer section, the answers are appended to every split section so the
+    model can always match questions to their answers. This prevents the
+    common failure where questions land in section A and answers in section B,
+    causing hallucinated or mismatched answers.
     """
     pages: List[str] = []
     try:
@@ -131,9 +188,47 @@ def split_pdf_into_sections(
 
     useful_chars = sum(len(page) for page in pages)
     if pages and useful_chars >= 200:
+        full_text = "\n\n".join(page for page in pages if page)
         page_count = len(pages)
+
+        answer_start = _find_answer_section_start(full_text)
+        answer_block: Optional[str] = None
+        if answer_start is not None:
+            answer_block = full_text[answer_start:].strip()
+            cap = max(2000, int(max_chars * 0.45))
+            if len(answer_block) > cap:
+                answer_block = answer_block[:cap]
+
+        # 1-2 page PDFs stay as one request. Anything larger is split so
+        # several LLM calls can run in parallel — one call tops out around
+        # 10-15 questions, which is why a whole chapter was returning ~10 rows.
+        tiny = page_count <= 2
+        if tiny:
+            label = "Full chapter (with answers)" if answer_block else "Full chapter"
+            return [(label, full_text)]
+
+        if answer_block:
+            questions_text = full_text[:answer_start].strip()
+            q_budget = max(4_000, math.ceil(len(questions_text) / max(1, desired_sections)))
+            q_max = max(2_000, min(max_chars - len(answer_block) - 200, q_budget))
+            windows = _window_chunks(questions_text, q_max)
+            sections: List[tuple[str, str]] = []
+            for i, window in enumerate(windows):
+                label = f"Section {i + 1} (with answers)"
+                combined = (
+                    f"{window}\n\n"
+                    f"{'=' * 50}\n"
+                    f"ANSWERS SECTION (for matching to questions above)\n"
+                    f"{'=' * 50}\n\n"
+                    f"{answer_block}"
+                )
+                sections.append((label, combined))
+            if sections:
+                return sections
+
+        # --- Standard page-range splitting ---
         group_size = max(1, min(max_pages, math.ceil(page_count / max(1, desired_sections))))
-        sections: List[tuple[str, str]] = []
+        sections = []
         for start in range(0, page_count, group_size):
             end = min(start + group_size, page_count)
             text = "\n\n".join(page for page in pages[start:end] if page).strip()
@@ -151,13 +246,40 @@ def split_pdf_into_sections(
     text = (fallback_text or "").strip()
     if not text:
         return []
+
+    # --- Q&A-aware splitting for OCR/plain text ---
+    answer_start = _find_answer_section_start(text)
+    if answer_start is not None:
+        if len(text) <= 8_000:
+            return [("Full chapter (with answers)", text)]
+
+        answer_block = text[answer_start:].strip()
+        cap = max(2000, int(max_chars * 0.45))
+        if len(answer_block) > cap:
+            answer_block = answer_block[:cap]
+        questions_text = text[:answer_start].strip()
+        q_budget = max(4_000, math.ceil(len(questions_text) / max(1, desired_sections)))
+        q_max = max(2_000, min(max_chars - len(answer_block) - 200, q_budget))
+        windows = _window_chunks(questions_text, q_max)
+        return [
+            (f"Section {i + 1} (with answers)",
+             f"{w}\n\n{'=' * 50}\nANSWERS SECTION\n{'=' * 50}\n\n{answer_block}")
+            for i, w in enumerate(windows)
+        ]
+
     # Balance OCR/plain text across the available keys instead of leaving one
     # giant section on key 1. Keep the normal token-safe ceiling as an upper bound.
-    balanced_chars = max(8_000, math.ceil(len(text) / max(1, desired_sections)))
+    balanced_chars = max(4_000, math.ceil(len(text) / max(1, desired_sections)))
     window_size = min(max_chars, balanced_chars)
+    windows = _window_chunks(text, window_size)
+    # Merge a tiny trailing fragment (< 1% of total) into the previous section
+    # to avoid sending a useless 20-character chunk as its own LLM request.
+    if len(windows) > 1 and len(windows[-1]) < max(200, len(text) // 100):
+        windows[-2] = windows[-2] + " " + windows[-1]
+        windows = windows[:-1]
     return [
         (f"Section {i + 1}", window)
-        for i, window in enumerate(_window_chunks(text, window_size))
+        for i, window in enumerate(windows)
     ]
 
 

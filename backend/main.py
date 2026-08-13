@@ -106,6 +106,30 @@ OPENAI_API_KEYS = [
     ) if k
 ]
 
+# Anthropic API keys — used as automatic fallback when OpenAI fails (rate
+# limit, timeout, 5xx). When set, each OpenAI client is paired with a Claude
+# client so a transient OpenAI failure still produces results.
+ANTHROPIC_API_KEY = _env("ANTHROPIC_API_KEY")
+ANTHROPIC_API_KEYS = [
+    k for k in (
+        ANTHROPIC_API_KEY,
+        _env("ANTHROPIC_API_KEY_2"), _env("ANTHROPIC_API_KEY_3"),
+    ) if k
+]
+
+# Azure OpenAI — used as the FIRST fallback before Anthropic.
+# Chain: OpenAI (primary) → Azure OpenAI → Anthropic Claude.
+AZURE_OPENAI_CONFIG = None
+_azure_key = _env("AZURE_OPENAI_API_KEY")
+_azure_endpoint = _env("AZURE_OPENAI_ENDPOINT")
+if _azure_key and _azure_endpoint:
+    AZURE_OPENAI_CONFIG = {
+        "api_key": _azure_key,
+        "endpoint": _azure_endpoint,
+        "deployment": _env("AZURE_OPENAI_DEPLOYMENT"),
+        "api_version": _env("AZURE_OPENAI_API_VERSION", "2024-10-21"),
+    }
+
 APP_PASSWORD = _env("APP_PASSWORD")
 MAX_UPLOAD_MB = _env_int("MAX_UPLOAD_MB", 30)
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
@@ -113,6 +137,11 @@ MIN_QUESTIONS_PER_PDF = _env_int("MIN_QUESTIONS_PER_PDF", 70)
 MAX_QUESTIONS_PER_PDF = _env_int("MAX_QUESTIONS_PER_PDF", 80)
 _ALLOWED_ORIGINS_RAW = _env("ALLOWED_ORIGINS")
 ALLOWED_ORIGINS = [o.strip() for o in _ALLOWED_ORIGINS_RAW.split(",") if o.strip()]
+
+# --- Smart provider selection ---
+# If Azure is configured and OpenAI has no working keys (or no credits),
+# use Azure directly as primary to avoid wasted fallback latency.
+USE_AZURE_AS_PRIMARY = bool(AZURE_OPENAI_CONFIG) and not OPENAI_API_KEYS
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -156,11 +185,13 @@ if not APP_PASSWORD:
         "APP_PASSWORD is unset — /api/extract_tsv and /api/export_tsv are "
         "UNAUTHENTICATED. Set it before exposing this publicly."
     )
-if not OPENAI_API_KEYS:
+if not OPENAI_API_KEYS and not AZURE_OPENAI_CONFIG and not ANTHROPIC_API_KEYS:
     logger.warning(
-        "OPENAI_API_KEY is unset — extraction will fail unless the caller "
-        "supplies a key with the request."
+        "No LLM API key configured — extraction will fail. Set OPENAI_API_KEY "
+        "or AZURE_OPENAI_API_KEY in the backend .env file."
     )
+elif not OPENAI_API_KEYS and AZURE_OPENAI_CONFIG:
+    logger.info("OPENAI_API_KEY is unset — using Azure OpenAI as the primary provider.")
 
 app.add_middleware(
     CORSMiddleware,
@@ -193,24 +224,29 @@ def require_access(x_access_password: str = Header(default="")) -> None:
 def _resolve_api_key(supplied: str) -> str:
     """Prefer a caller-supplied key, else fall back to the server's own."""
     key = (supplied or "").strip() or (OPENAI_API_KEYS[0] if OPENAI_API_KEYS else "")
+    if not key and AZURE_OPENAI_CONFIG:
+        key = AZURE_OPENAI_CONFIG["api_key"]
     if not key:
         raise HTTPException(
             status_code=503,
             detail=(
-                "The server has no OpenAI API key configured. Set OPENAI_API_KEY "
-                "in the backend environment."
+                "The server has no API key configured. Set OPENAI_API_KEY or "
+                "AZURE_OPENAI_API_KEY in the backend environment."
             ),
         )
     return key
 
 
 def _resolve_api_keys(supplied: str) -> tuple[list[str], str]:
-    """Return (keys, provider) — always OpenAI.
+    """Return (keys, provider) — picks the best available provider.
 
-    A key the caller types into the form is used alone — it's their account,
-    not the operator's pool, that should get charged. Only when no key is
-    supplied does the request draw on the server's full key pool for parallel
-    extraction.
+    Priority:
+    1. Caller-supplied key (their account)
+    2. Server's OpenAI key pool (if configured)
+    3. Azure key (if configured — used as a dummy key since Azure client is
+       built separately; the key just needs to be non-empty to pass validation)
+
+    The actual Azure/fallback routing happens in _build_clients.
     """
     supplied = (supplied or "").strip()
     if supplied:
@@ -219,11 +255,17 @@ def _resolve_api_keys(supplied: str) -> tuple[list[str], str]:
     if OPENAI_API_KEYS:
         return OPENAI_API_KEYS, "openai"
 
+    # No OpenAI keys — if Azure is configured, use a placeholder key so the
+    # pipeline starts. The _build_clients function will build Azure clients
+    # directly when it sees azure_config is set and primary keys are dummy.
+    if AZURE_OPENAI_CONFIG:
+        return [AZURE_OPENAI_CONFIG["api_key"]], "azure"
+
     raise HTTPException(
         status_code=503,
         detail=(
-            "No OpenAI API key configured. Set OPENAI_API_KEY in the backend "
-            "environment (.env file)."
+            "No API key configured. Set OPENAI_API_KEY or AZURE_OPENAI_API_KEY "
+            "in the backend environment (.env file)."
         ),
     )
 
@@ -283,10 +325,16 @@ def get_config() -> dict:
         # Lets the UI show a password field only when the gate is actually on,
         # and skip asking for an API key when the server already has one.
         "auth_required": bool(APP_PASSWORD),
-        "server_key_configured": bool(OPENAI_API_KEYS),
+        "server_key_configured": bool(
+            OPENAI_API_KEYS or AZURE_OPENAI_CONFIG or ANTHROPIC_API_KEYS
+        ),
         # How many API key slots are filled in — lets the UI say
         # "extracting with N keys in parallel" instead of just yes/no.
-        "server_key_count": len(OPENAI_API_KEYS),
+        "server_key_count": len(OPENAI_API_KEYS) if OPENAI_API_KEYS else (
+            1 if AZURE_OPENAI_CONFIG or ANTHROPIC_API_KEYS else 0
+        ),
+        "fallback_configured": bool(AZURE_OPENAI_CONFIG or ANTHROPIC_API_KEYS),
+        "llm_provider": "azure" if USE_AZURE_AS_PRIMARY else "openai",
         "question_target": {
             "minimum": MIN_QUESTIONS_PER_PDF,
             "maximum": MAX_QUESTIONS_PER_PDF,
@@ -607,33 +655,24 @@ async def extract_tsv_endpoint(
         )
 
         try:
-            if mode == "fast":
-                # Single chapter, one request per mark band.
-                outcome = extract_tsv(
-                    pdf_text, class_value, subject, chapter_name, question_selection,
-                    api_keys=resolved_keys, model=model, max_tokens=int(max_tokens),
-                    language=language, board_id=board_id,
-                    min_questions=MIN_QUESTIONS_PER_PDF,
-                    max_questions=MAX_QUESTIONS_PER_PDF,
-                    provider=provider,
-                )
-            else:
-                # Complete: preserve page ranges, spread sections across every
-                # configured key, then merge/deduplicate/cap once per PDF.
-                sections = split_pdf_into_sections(
-                    tmp_path, pdf_text,
-                    # Ten 2-5 page sections normally yield ~8 questions each;
-                    # five keys process two sections apiece.
-                    desired_sections=max(len(resolved_keys), 10), max_pages=5,
-                )
-                outcome = extract_tsv_sectionwise(
-                    sections, class_value, subject, question_selection,
-                    api_keys=resolved_keys, model=model, max_tokens=int(max_tokens),
-                    language=language, board_id=board_id, chapter_name=chapter_name,
-                    min_questions=MIN_QUESTIONS_PER_PDF,
-                    max_questions=MAX_QUESTIONS_PER_PDF,
-                    provider=provider,
-                )
+            # Always split into page/text sections so several LLM requests run
+            # in parallel. A single request tops out around 10-15 questions.
+            sections = split_pdf_into_sections(
+                tmp_path, pdf_text,
+                desired_sections=max(len(resolved_keys), 5), max_pages=4,
+            )
+            if not sections:
+                sections = [("Full chapter", pdf_text)]
+            outcome = extract_tsv_sectionwise(
+                sections, class_value, subject, question_selection,
+                api_keys=resolved_keys, model=model, max_tokens=int(max_tokens),
+                language=language, board_id=board_id, chapter_name=chapter_name,
+                min_questions=MIN_QUESTIONS_PER_PDF,
+                max_questions=MAX_QUESTIONS_PER_PDF,
+                provider=provider,
+                anthropic_keys=ANTHROPIC_API_KEYS or None,
+                azure_config=AZURE_OPENAI_CONFIG,
+            )
             tsv = outcome.tsv
         except InputTooLargeError as exc:
             log_event("extract.too_large", run_id=run_id, chars=len(pdf_text))

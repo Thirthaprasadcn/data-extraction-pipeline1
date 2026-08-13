@@ -30,6 +30,9 @@ def _load_app(monkeypatch, **env):
     for key in (
         "OPENAI_API_KEY", "OPENAI_API_KEY_2", "OPENAI_API_KEY_3", "OPENAI_API_KEY_4",
         "OPENAI_API_KEY_5", "OPENAI_API_KEY_6",
+        "AZURE_OPENAI_API_KEY", "AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_DEPLOYMENT",
+        "AZURE_OPENAI_API_VERSION",
+        "ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY_2", "ANTHROPIC_API_KEY_3",
         "APP_PASSWORD", "ALLOWED_ORIGINS", "MAX_UPLOAD_MB", "LOG_JSON",
     ):
         monkeypatch.delenv(key, raising=False)
@@ -134,7 +137,23 @@ def test_missing_server_key_returns_503_not_400(monkeypatch):
     response = client.post("/api/extract_tsv", files=_pdf_upload())
     assert response.status_code == 503
     detail = response.json()["detail"]
-    assert "OPENAI_API_KEY" in detail
+    assert "OPENAI_API_KEY" in detail or "AZURE_OPENAI_API_KEY" in detail
+
+
+def test_azure_only_counts_as_a_configured_server_key(monkeypatch):
+    main = _load_app(
+        monkeypatch,
+        AZURE_OPENAI_API_KEY="azure-key",
+        AZURE_OPENAI_ENDPOINT="https://example.openai.azure.com/",
+        AZURE_OPENAI_DEPLOYMENT="gpt-4o",
+    )
+    body = TestClient(main.app).get("/api/config").json()
+    assert body["server_key_configured"] is True
+    assert body["llm_provider"] == "azure"
+    assert body["fallback_configured"] is True
+    keys, provider = main._resolve_api_keys("")
+    assert provider == "azure"
+    assert keys == ["azure-key"]
 
 
 def test_caller_key_overrides_server_key(monkeypatch):
