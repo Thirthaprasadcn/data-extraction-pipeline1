@@ -606,18 +606,7 @@ async def extract_tsv_endpoint(
         # raises on a corrupt or non-PDF payload rather than returning empty.
         # Without this guard that surfaces as an unhandled 500 + stack trace.
         try:
-            # When language is "auto", infer OCR language from the subject.
-            # This ensures English chapters use English OCR, not Kannada.
-            ocr_language = language
-            if ocr_language == "auto" and subject:
-                subj_lower = subject.lower()
-                if subj_lower in ("english",):
-                    ocr_language = "en"
-                elif subj_lower in ("kannada",):
-                    ocr_language = "kn"
-                elif subj_lower in ("hindi", "sanskrit"):
-                    ocr_language = "hi"
-            pdf_text = extract_pdf_text(tmp_path, language=ocr_language)
+            pdf_text = extract_pdf_text(tmp_path, language=language)
         except Exception as exc:
             name = type(exc).__name__
             if name in _OCR_DEPENDENCY_ERRORS:

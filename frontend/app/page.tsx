@@ -25,7 +25,7 @@ type Cfg = {
 };
 
 const LANGUAGE_LABELS: Record<string, string> = {
-  auto: "Auto-detect (same as PDF)",
+  auto: "Auto-detect (every language in the PDF)",
   en: "English", kn: "Kannada", hi: "Hindi", ta: "Tamil", te: "Telugu",
   mr: "Marathi", ur: "Urdu", sa: "Sanskrit", ml: "Malayalam", bn: "Bengali",
   gu: "Gujarati", pa: "Punjabi", or: "Odia", as: "Assamese",
@@ -306,7 +306,7 @@ function TsvMode({ cfg }: { cfg: Cfg | null }) {
   const selections = cfg?.question_selections ?? [
     "All Questions", "Only 1 Mark", "Only 2-5 Marks", "MCQs Only", "Long Answers Only",
   ];
-  const tsvLanguages = cfg?.tsv_languages ?? ["auto", "en", "kn", "hi", "ta", "te", "mr", "ur"];
+  const tsvLanguages = cfg?.tsv_languages ?? ["auto", "en", "kn", "hi", "ta", "te", "mr", "ur", "sa", "ml", "bn", "gu", "pa", "or", "as"];
   const models = cfg?.tsv_models ?? ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1"];
   const activeLevel = levels.find((l) => l.id === levelId) ?? levels[0];
 
@@ -603,7 +603,7 @@ function TsvMode({ cfg }: { cfg: Cfg | null }) {
             <select className="input" value={language} onChange={(e) => setLanguage(e.target.value)}>
               {tsvLanguages.map((l) => <option key={l} value={l}>{LANGUAGE_LABELS[l] ?? l}</option>)}
             </select>
-            <p className="mt-1 text-xs text-muted">Questions &amp; answers are always kept in the PDF&apos;s original language; this sets the language of explanations &amp; tips.</p>
+            <p className="mt-1 text-xs text-muted">Leave on Auto-detect to extract every language in the PDF (English, Kannada, Hindi, Tamil, and any other script that appears) without translating. A specific choice only sets the language of explanations &amp; tips.</p>
           </Field>
           <hr className="border-border" />
           <Field label="Model">
@@ -764,7 +764,7 @@ function TsvMode({ cfg }: { cfg: Cfg | null }) {
         )}
 
         {uploadMode === "single" && !result && !loading && (
-          <p className="text-sm text-muted">Upload a chapter PDF (with its Questions &amp; Answers), fill the chapter details, and click <strong>Extract to TSV</strong>.</p>
+          <p className="text-sm text-muted">Upload a questions-and-answers PDF or a textbook chapter (end-of-chapter exercises and answer keys are both extracted). Questions in every language in the PDF are kept. Fill the chapter details, then click <strong>Extract to TSV</strong>.</p>
         )}
       </main>
       </div>
@@ -1118,8 +1118,8 @@ function Dropzone({ file, setFile, inputRef }: {
         <p className="text-sm font-medium">📄 {file.name} <span className="text-muted">({(file.size / 1024).toFixed(0)} KB)</span></p>
       ) : (
         <>
-          <p className="text-sm font-medium">Drop a chapter PDF here, or click to browse</p>
-          <p className="mt-1 text-xs text-muted">One PDF — should contain the chapter&apos;s questions &amp; answers</p>
+          <p className="text-sm font-medium">Drop a PDF here, or click to browse</p>
+          <p className="mt-1 text-xs text-muted">Questions &amp; answers PDF, or a textbook chapter (exercises at the end + answer key). Every language in the file is extracted.</p>
         </>
       )}
     </div>

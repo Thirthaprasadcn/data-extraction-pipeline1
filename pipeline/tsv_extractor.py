@@ -49,7 +49,8 @@ class InputTooLargeError(ValueError):
 # bookmarks. Covers English plus the Indic-script words for chapter/lesson.
 _CHAPTER_HEADING_RE = re.compile(
     r"^[ \t]*(?:chapter|unit|lesson|ಅಧ್ಯಾಯ|ಪಾಠ|अध्याय|पाठ|प्रकरण|"
-    r"அத்தியாயம்|இயல்|అధ్యాయం|పాఠం|باب|سبق)[ \t]*[-–—:.]?[ \t]*"
+    r"அத்தியாயம்|இயல்|అధ్యాయం|పాఠం|অধ্যায়|પ્રકરણ|"
+    r"ਅਧਿਆਇ|ଅଧ୍ୟାୟ|അധ്യായം|باب|سبق)[ \t]*[-–—:.]?[ \t]*"
     r"(?:\d{1,2}|[IVXLC]{1,5})\b.*$",
     re.IGNORECASE | re.MULTILINE,
 )
@@ -173,7 +174,8 @@ _SYSTEM = (
     "You extract ALL educational content into STRICT TSV. "
     "Output EVERY question found in the PDF — never stop early, never output just a sample. "
     "Header row first, then ALL data rows. No commentary. "
-    "Preserve the source language and script exactly — never translate."
+    "Preserve every source language and script exactly — never translate. "
+    "Extract English, and every other script that appears in the PDF."
 )
 
 _SCRIPT_RANGES = {
@@ -183,7 +185,32 @@ _SCRIPT_RANGES = {
     "te": ((0x0C00, 0x0C7F),),
     "ml": ((0x0D00, 0x0D7F),),
     "ur": ((0x0600, 0x06FF),),
+    "bn": ((0x0980, 0x09FF),),
+    "gu": ((0x0A80, 0x0AFF),),
+    "pa": ((0x0A00, 0x0A7F),),
+    "or": ((0x0B00, 0x0B7F),),
 }
+
+
+def _script_counts(text: str) -> dict:
+    counts = {code: 0 for code in _SCRIPT_RANGES}
+    latin = 0
+    for char in text or "":
+        point = ord(char)
+        if ("A" <= char <= "Z") or ("a" <= char <= "z"):
+            latin += 1
+            continue
+        for code, ranges in _SCRIPT_RANGES.items():
+            if any(start <= point <= end for start, end in ranges):
+                counts[code] += 1
+                break
+    counts["en"] = latin
+    return counts
+
+
+def detect_present_scripts(text: str, min_chars: int = 12) -> set:
+    """Return every script that appears often enough in *text*."""
+    return {code for code, amount in _script_counts(text).items() if amount >= min_chars}
 
 
 def detect_source_language(text: str) -> str:
@@ -193,25 +220,20 @@ def detect_source_language(text: str) -> str:
     derived independently for every uploaded PDF, so no model response or
     previous batch can influence it.
     """
-    counts = {code: 0 for code in _SCRIPT_RANGES}
-    latin = 0
-    for char in text or "":
-        point = ord(char)
-        if ("A" <= char <= "Z") or ("a" <= char <= "z"):
-            latin += 1
-        for code, ranges in _SCRIPT_RANGES.items():
-            if any(start <= point <= end for start, end in ranges):
-                counts[code] += 1
-                break
-    counts["en"] = latin
+    counts = _script_counts(text)
     code, amount = max(counts.items(), key=lambda item: item[1])
     return code if amount >= 20 else "auto"
 
 
 def filter_rows_to_source_script(tsv_text: str, source_text: str) -> tuple[str, int]:
-    """Drop model rows written in a script absent from this PDF section."""
-    source_language = detect_source_language(source_text)
-    if source_language == "auto":
+    """Drop model rows written in a script that never appears in this PDF.
+
+    Bilingual papers (for example English + another Indic script) keep rows in
+    every script that is actually printed. A row is removed only when its
+    script is absent from the source text.
+    """
+    source_scripts = detect_present_scripts(source_text, min_chars=20)
+    if not source_scripts:
         return tsv_text, 0
     rows = parse_tsv(tsv_text)
     if not rows:
@@ -223,10 +245,9 @@ def filter_rows_to_source_script(tsv_text: str, source_text: str) -> tuple[str, 
     kept = [rows[0]]
     rejected = 0
     for row in rows[1:]:
-        question_language = detect_source_language(
-            row[question_at] if len(row) > question_at else ""
-        )
-        if question_language not in ("auto", source_language):
+        question = row[question_at] if len(row) > question_at else ""
+        row_scripts = detect_present_scripts(question, min_chars=8)
+        if row_scripts and not (row_scripts & source_scripts):
             rejected += 1
         else:
             kept.append(row)
@@ -244,12 +265,19 @@ _BAND_PLAN = {
 
 
 _ANSWER_REQUIRED_DIRECTIVE = (
-    "ANSWER RULE (mandatory): every output row MUST include the printed answer. "
-    "1-mark MCQ: correct_answer is A/B/C/D. "
-    "2-mark, 3-mark, 4-mark, and 5-mark questions: copy the FULL printed answer "
-    "into BOTH correct_answer and two_to_five_correct_answer. "
-    "Match question numbers to any ANSWERS / Answer Key / Solutions section. "
-    "Never leave answers blank. Never skip long answers or essays."
+    "ANSWER RULE (mandatory): copy every answer WORD-FOR-WORD from the printed "
+    "ANSWERS / answer key. That may be a Q&A PDF, the end of a chapter, or the "
+    "end of the textbook. Never invent or paraphrase. "
+    "Also extract EVERY question from end-of-chapter Exercises, not only from a "
+    "dedicated LBA booklet. Extract every language/script in this content; never "
+    "translate. "
+    "1-mark: options JSON and correct_answer A/B/C/D. "
+    "2-5 mark: leave options and correct_answer empty; put "
+    '{\"A\":\"<exact printed answer>\",\"B\":\"<another chapter answer>\"} '
+    "in two_to_five_options and A or B in two_to_five_correct_answer. "
+    "easy_explanation MUST be 800-2000 characters using Steps A-E. "
+    "memory_tip MUST be 500-1200 characters using Parts 1-5. "
+    "Never skip long answers or essays."
 )
 
 
@@ -1217,12 +1245,26 @@ def _extract_units(
         # renders a byte-identical prefix; the restriction is appended last so
         # OpenAI's automatic prompt caching can reuse everything before it.
         selection = "All Questions" if band else question_selection
-        detected_language = detect_source_language(text)
-        effective_language = detected_language if detected_language != "auto" else language
+        present_scripts = sorted(detect_present_scripts(text, min_chars=20))
+        if language and language != "auto":
+            effective_language = language
+        elif len(present_scripts) == 1:
+            effective_language = present_scripts[0]
+        else:
+            effective_language = "auto"
         base = render_prompt(
             text, class_value, subject, name, selection, effective_language, board_id,
         )
-        if detected_language != "auto":
+        if len(present_scripts) >= 2:
+            base += (
+                "\n\nSOURCE SCRIPT CHECK: this PDF section contains these scripts: "
+                f"{', '.join(present_scripts)}. Extract EVERY question in EVERY "
+                "language/script that appears. Never translate. Never drop a "
+                "language. Keep each question and its printed answer in the "
+                "script they were printed in."
+            )
+        elif len(present_scripts) == 1:
+            detected_language = present_scripts[0]
             base += (
                 "\n\nSOURCE SCRIPT CHECK: this PDF section was detected as "
                 f"LANGUAGE={detected_language}. question_text_en, printed options, "
@@ -1539,12 +1581,13 @@ def _generation_directive(target: int, selection: str = "All Questions") -> str:
         f"Use this balanced mark quota: {quota_text}. Include every selected mark band "
         f"({band_text}); do not turn the whole section into 1-mark MCQs unless MCQs "
         "were explicitly selected. Apply the required "
-        "question_type mapping and put 2-5 mark answers in BOTH correct_answer and "
-        "two_to_five_correct_answer. "
+        "question_type mapping. For 2-5 mark rows put the exact printed answer "
+        'in two_to_five_options as {"A":"...","B":"..."} and A or B in '
+        "two_to_five_correct_answer; leave options and correct_answer empty. "
         "Derive every answer strictly from facts stated in the section; never introduce "
         "outside facts. Mix the selected mark values where the material supports them. "
-        "To fit all rows, keep easy_explanation to 2-4 concise sentences and memory_tip "
-        "to one concise sentence. Output exactly one TSV row per question."
+        "Write easy_explanation (800-2000 characters, Steps A-E) and memory_tip "
+        "(500-1200 characters, Parts 1-5) for every row. Output exactly one TSV row per question."
     )
 
 

@@ -67,14 +67,13 @@ _OCR_ALL_LANGS = "+".join(sorted(set(LANGUAGE_TO_TESSERACT.values())))
 def _tesseract_lang(language: Optional[str]) -> str:
     """Map the UI language to installed Tesseract data.
 
-    For ``auto``, use OCR_LANG when configured. Asking Tesseract for every
-    known script fails on native Windows installations that only have a small
-    set of trained-data files installed.
+    For ``auto``, use OCR_LANG when configured, otherwise every mapped pack
+    so a scan is not forced into a single script.
     """
     code = (language or "").strip().lower()
     if code in LANGUAGE_TO_TESSERACT:
         return LANGUAGE_TO_TESSERACT[code]
-    return os.environ.get("OCR_LANG", "").strip() or "eng"
+    return os.environ.get("OCR_LANG", "").strip() or _OCR_ALL_LANGS
 
 
 def extract_pdf_text(pdf_path: str, ocr_fn=None, language: str = "auto") -> str:
@@ -115,7 +114,9 @@ _ANSWER_SECTION_RE = _re.compile(
     r"^\s*(?:(?:[IVX]+|\d+)\s*[.)\:\-]\s*)?"
     r"(?:answers?(?:\s+key)?|answer\s*key|solutions?|"
     r"उत्तर(?:माला)?|ಉತ್ತರಗಳು|ಉತ್ತರ|"
-    r"விடைகள்|సమాధానాలు|उत्तरे)"
+    r"விடைகள்|సమాధానాలు|उत्तरे|"
+    r"উত্তর(?:মালা)?|જવાબો|ਉੱਤਰ|ଉତ୍ତର|"
+    r"ഉത്തരങ്ങൾ|ഉത്തരം|جوابات|جواب)"
     r"(?:\s+(?:section|key))?"
     r"\s*[:.\-]?\s*$",
     _re.IGNORECASE | _re.MULTILINE,
@@ -126,6 +127,24 @@ _QUESTION_MARKER_RE = _re.compile(
     r"(?:^|\n)\s*(?:Q\.?\s*\d+|q\.?\s*\d+|\d+\s*[.)]\s|"
     r"(?:I|II|III|IV|V|VI|VII|VIII|IX|X)\s*[.)]\s)",
     _re.MULTILINE,
+)
+
+# End-of-chapter / textbook exercise headings. Used to skip theory pages and
+# extract from the question blocks at the end of a chapter or book.
+_EXERCISE_HEADING_RE = _re.compile(
+    r"^\s*(?:(?:[IVX]+|\d+)\s*[.)\:\-]\s*)?(?:"
+    r"exercises?|let'?s\s+(?:practi[sz]e|recall|revise|try)|"
+    r"in[\s-]?text\s+questions?|review\s+questions?|"
+    r"questions?\s+(?:for\s+)?(?:practice|exercise)|"
+    r"terminal\s+questions?|assess\s+yourself|"
+    r"think\s+and\s+(?:answer|discuss)|"
+    r"answer\s+the\s+following|fill\s+in\s+the\s+blanks|"
+    r"choose\s+the\s+correct|match\s+the\s+following|"
+    r"अभ्यास|प्रश्नावली|प्रश्न|ಅಭ್ಯಾಸ|ಪ್ರಶ್ನೆಗಳು|"
+    r"வினாக்கள்|ప్రశ్నలు|પ્રશ્નો|প্রশ্ন|"
+    r"ਪ੍ਰਸ਼ਨ|ପ୍ରଶ୍ନ|ചോദ്യങ്ങൾ|سوالات"
+    r")\b.*$",
+    _re.IGNORECASE | _re.MULTILINE,
 )
 
 
@@ -154,6 +173,102 @@ def _has_qa_structure(text: str) -> bool:
     has_questions = len(_QUESTION_MARKER_RE.findall(text)) >= 2
     has_answers = _ANSWER_SECTION_RE.search(text) is not None
     return has_questions and has_answers
+
+
+def _first_exercise_offset(text: str) -> Optional[int]:
+    match = _EXERCISE_HEADING_RE.search(text or "")
+    return match.start() if match else None
+
+
+def _looks_like_textbook(text: str) -> bool:
+    """True when the PDF is a chapter/book with theory before the questions.
+
+    A dedicated questions-and-answers PDF has numbered items near the start.
+    A textbook usually has a long lesson body, then Exercises / review
+    questions, then sometimes an answer key at the end of the book.
+    """
+    text = text or ""
+    if len(text) < 4000:
+        return False
+    exercise_at = _first_exercise_offset(text)
+    if exercise_at is not None and exercise_at >= max(2500, int(len(text) * 0.2)):
+        return True
+    front = text[: max(1, len(text) // 5)]
+    back = text[int(len(text) * 0.7) :]
+    return (
+        len(_QUESTION_MARKER_RE.findall(front)) < 2
+        and len(_QUESTION_MARKER_RE.findall(back)) >= 3
+    )
+
+
+def _prepare_question_and_answer_text(text: str) -> tuple[str, Optional[str]]:
+    """Return (questions_text, answer_block) for both Q&A PDFs and textbooks.
+
+    Q&A PDF: keep the full question paper and any Answers section.
+    Textbook: skip leading theory and keep end-of-chapter exercises plus the
+    answer key (or the last stretch of the book if no Answers heading exists).
+    """
+    text = (text or "").strip()
+    if not text:
+        return "", None
+
+    answer_start = _find_answer_section_start(text)
+    answer_block: Optional[str] = None
+    if answer_start is not None:
+        answer_block = text[answer_start:].strip() or None
+
+    questions_limit = answer_start if answer_start is not None else len(text)
+    questions_text = text[:questions_limit].strip()
+
+    if _looks_like_textbook(text):
+        exercise_at = _first_exercise_offset(text)
+        focus = exercise_at
+        if focus is None:
+            # Fall back to the last 40% — that is where chapter exercises live.
+            focus = int(len(text) * 0.6)
+        if focus < questions_limit:
+            questions_text = text[focus:questions_limit].strip() or questions_text
+        if answer_block is None and len(text) > 8000:
+            tail = text[int(len(text) * 0.8) :].strip()
+            if tail and tail not in questions_text:
+                answer_block = tail
+
+    return questions_text, answer_block
+
+
+def _sections_with_answers(
+    questions_text: str,
+    answer_block: Optional[str],
+    desired_sections: int,
+    max_chars: int,
+) -> List[tuple[str, str]]:
+    """Window the question text and append the answer key to every window."""
+    if not questions_text:
+        return []
+    if answer_block:
+        cap = max(2000, int(max_chars * 0.45))
+        if len(answer_block) > cap:
+            answer_block = answer_block[:cap]
+        q_budget = max(4_000, math.ceil(len(questions_text) / max(1, desired_sections)))
+        q_max = max(2_000, min(max_chars - len(answer_block) - 200, q_budget))
+        suffix = (
+            f"\n\n{'=' * 50}\n"
+            f"ANSWERS SECTION (for matching to questions above)\n"
+            f"{'=' * 50}\n\n"
+            f"{answer_block}"
+        )
+        windows = _window_chunks(questions_text, q_max)
+        return [
+            (f"Section {i + 1} (exercises + answers)", w + suffix)
+            for i, w in enumerate(windows)
+        ]
+
+    balanced = max(4_000, math.ceil(len(questions_text) / max(1, desired_sections)))
+    windows = _window_chunks(questions_text, min(max_chars, balanced))
+    if len(windows) > 1 and len(windows[-1]) < max(200, len(questions_text) // 100):
+        windows[-2] = windows[-2] + " " + windows[-1]
+        windows = windows[:-1]
+    return [(f"Section {i + 1}", w) for i, w in enumerate(windows)]
 
 
 def split_pdf_into_sections(
@@ -191,40 +306,16 @@ def split_pdf_into_sections(
         full_text = "\n\n".join(page for page in pages if page)
         page_count = len(pages)
 
-        answer_start = _find_answer_section_start(full_text)
-        answer_block: Optional[str] = None
-        if answer_start is not None:
-            answer_block = full_text[answer_start:].strip()
-            cap = max(2000, int(max_chars * 0.45))
-            if len(answer_block) > cap:
-                answer_block = answer_block[:cap]
-
-        # 1-2 page PDFs stay as one request. Anything larger is split so
-        # several LLM calls can run in parallel — one call tops out around
-        # 10-15 questions, which is why a whole chapter was returning ~10 rows.
         tiny = page_count <= 2
         if tiny:
-            label = "Full chapter (with answers)" if answer_block else "Full chapter"
-            return [(label, full_text)]
+            return [("Full chapter", full_text)]
 
-        if answer_block:
-            questions_text = full_text[:answer_start].strip()
-            q_budget = max(4_000, math.ceil(len(questions_text) / max(1, desired_sections)))
-            q_max = max(2_000, min(max_chars - len(answer_block) - 200, q_budget))
-            windows = _window_chunks(questions_text, q_max)
-            sections: List[tuple[str, str]] = []
-            for i, window in enumerate(windows):
-                label = f"Section {i + 1} (with answers)"
-                combined = (
-                    f"{window}\n\n"
-                    f"{'=' * 50}\n"
-                    f"ANSWERS SECTION (for matching to questions above)\n"
-                    f"{'=' * 50}\n\n"
-                    f"{answer_block}"
-                )
-                sections.append((label, combined))
-            if sections:
-                return sections
+        questions_text, answer_block = _prepare_question_and_answer_text(full_text)
+        focused = _sections_with_answers(
+            questions_text or full_text, answer_block, desired_sections, max_chars,
+        )
+        if focused:
+            return focused
 
         # --- Standard page-range splitting ---
         group_size = max(1, min(max_pages, math.ceil(page_count / max(1, desired_sections))))
@@ -247,25 +338,12 @@ def split_pdf_into_sections(
     if not text:
         return []
 
-    # --- Q&A-aware splitting for OCR/plain text ---
-    answer_start = _find_answer_section_start(text)
-    if answer_start is not None:
-        if len(text) <= 8_000:
-            return [("Full chapter (with answers)", text)]
-
-        answer_block = text[answer_start:].strip()
-        cap = max(2000, int(max_chars * 0.45))
-        if len(answer_block) > cap:
-            answer_block = answer_block[:cap]
-        questions_text = text[:answer_start].strip()
-        q_budget = max(4_000, math.ceil(len(questions_text) / max(1, desired_sections)))
-        q_max = max(2_000, min(max_chars - len(answer_block) - 200, q_budget))
-        windows = _window_chunks(questions_text, q_max)
-        return [
-            (f"Section {i + 1} (with answers)",
-             f"{w}\n\n{'=' * 50}\nANSWERS SECTION\n{'=' * 50}\n\n{answer_block}")
-            for i, w in enumerate(windows)
-        ]
+    questions_text, answer_block = _prepare_question_and_answer_text(text)
+    focused = _sections_with_answers(
+        questions_text or text, answer_block, desired_sections, max_chars,
+    )
+    if focused:
+        return focused
 
     # Balance OCR/plain text across the available keys instead of leaving one
     # giant section on key 1. Keep the normal token-safe ceiling as an upper bound.
