@@ -1084,8 +1084,8 @@ function TsvTable({ columns, rows }: { columns: string[]; rows: Record<string, s
           {rows.map((row, i) => (
             <tr key={i} className="border-b border-border/60 align-top last:border-0">
               {columns.map((c) => (
-                <td key={c} className="max-w-xs px-3 py-2">
-                  <div className="line-clamp-6 whitespace-pre-wrap break-words">{row[c] ?? ""}</div>
+                <td key={c} className={`px-3 py-2 ${c === "question_text_en" ? "min-w-[28rem] max-w-2xl" : "max-w-xs"}`}>
+                  <div className="whitespace-pre-wrap break-words">{row[c] ?? ""}</div>
                 </td>
               ))}
             </tr>

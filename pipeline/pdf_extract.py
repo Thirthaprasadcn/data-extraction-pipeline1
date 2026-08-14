@@ -253,7 +253,9 @@ def _sections_with_answers(
         q_max = max(2_000, min(max_chars - len(answer_block) - 200, q_budget))
         suffix = (
             f"\n\n{'=' * 50}\n"
-            f"ANSWERS SECTION (for matching to questions above)\n"
+            f"ANSWERS SECTION — use ONLY to fill answer columns.\n"
+            f"Do NOT copy these numbered answer-key lines into question_text_en.\n"
+            f"question_text_en must be the full question stem from the exercises above.\n"
             f"{'=' * 50}\n\n"
             f"{answer_block}"
         )
@@ -307,10 +309,12 @@ def split_pdf_into_sections(
         page_count = len(pages)
 
         tiny = page_count <= 2
-        if tiny:
-            return [("Full chapter", full_text)]
-
         questions_text, answer_block = _prepare_question_and_answer_text(full_text)
+        if tiny:
+            focused = _sections_with_answers(
+                questions_text or full_text, answer_block, 1, max_chars,
+            )
+            return focused or [("Full chapter", full_text)]
         focused = _sections_with_answers(
             questions_text or full_text, answer_block, desired_sections, max_chars,
         )

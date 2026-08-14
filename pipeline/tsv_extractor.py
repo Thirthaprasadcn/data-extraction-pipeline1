@@ -255,6 +255,65 @@ def filter_rows_to_source_script(tsv_text: str, source_text: str) -> tuple[str, 
     csv.writer(buf, delimiter="\t", quotechar='"', lineterminator="\n").writerows(kept)
     return buf.getvalue().rstrip("\n"), rejected
 
+
+# Numbered answer-key lines look like questions ("19. False", "20. a) (-2)")
+# but are the printed answers. Strip the numbering, then test the remainder.
+_QUESTION_NUMBER_PREFIX_RE = re.compile(
+    r"^(?:q(?:uestion)?\.?\s*)?(?:\d{1,3}\s*[.):\-]\s*)+"
+    r"(?:(?:[a-z]|[ivx]+|\([a-z]\))\s*[.):\-]?\s*)*",
+    re.IGNORECASE,
+)
+_ANSWER_KEY_BODY_RE = re.compile(
+    r"^(?:true|false|yes|no|t|f|none|nil|n/?a|"
+    r"positive|negative|zero|infinity|∞|"
+    r"[\d+\-−–—()[\].,\s/×÷=*∞a-ei]+(?:\s*(?:m|cm|kg|rs|₹))?)$",
+    re.IGNORECASE,
+)
+_QUESTION_CUE_RE = re.compile(
+    r"[?]|\b(?:what|why|how|which|who|when|where|define|explain|find|write|"
+    r"state|choose|fill|name|give|identify|describe|calculate|prove|show|"
+    r"match|tick|say|classify)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_answer_key_stub(question: str) -> bool:
+    """True when *question* is an answer-key line, not a question stem."""
+    text = re.sub(r"\s+", " ", question or "").strip()
+    if not text:
+        return True
+    stripped = _QUESTION_NUMBER_PREFIX_RE.sub("", text).strip(" .:-")
+    if not stripped:
+        return True
+    if _ANSWER_KEY_BODY_RE.match(stripped) and len(stripped) <= 80:
+        return True
+    if _QUESTION_NUMBER_PREFIX_RE.match(text) and len(stripped) < 18:
+        if not _QUESTION_CUE_RE.search(stripped):
+            return True
+    return False
+
+
+def filter_answer_key_stub_rows(tsv_text: str) -> tuple[str, int]:
+    """Drop rows whose question_text_en is a numbered answer, not a stem."""
+    rows = parse_tsv(tsv_text)
+    if not rows:
+        return tsv_text, 0
+    header = [cell.strip().lower() for cell in rows[0]]
+    if "question_text_en" not in header:
+        return tsv_text, 0
+    question_at = header.index("question_text_en")
+    kept = [rows[0]]
+    rejected = 0
+    for row in rows[1:]:
+        question = row[question_at] if len(row) > question_at else ""
+        if _is_answer_key_stub(question):
+            rejected += 1
+        else:
+            kept.append(row)
+    buf = io.StringIO()
+    csv.writer(buf, delimiter="\t", quotechar='"', lineterminator="\n").writerows(kept)
+    return buf.getvalue().rstrip("\n"), rejected
+
 # Mark bands each selection fans out to. Selections not listed here (or with a
 # single band) run as one request, exactly like the original serial path.
 _BAND_PLAN = {
@@ -271,6 +330,9 @@ _ANSWER_REQUIRED_DIRECTIVE = (
     "Also extract EVERY question from end-of-chapter Exercises, not only from a "
     "dedicated LBA booklet. Extract every language/script in this content; never "
     "translate. "
+    "question_text_en must be the FULL printed question stem — never only the "
+    "question number, and never the answer-key line (for example '19. False' "
+    "or '20. a) (-2)'). Those lines belong in the answer columns. "
     "1-mark: options JSON and correct_answer A/B/C/D. "
     "2-5 mark: leave options and correct_answer empty; put "
     '{\"A\":\"<exact printed answer>\",\"B\":\"<another chapter answer>\"} '
@@ -355,6 +417,7 @@ def _more_questions_directive(already_captured: List[str]) -> str:
         "A chapter typically has 20-80 questions. Extract EVERY remaining "
         "printed question from the PDF content that is not in this list. "
         "Do NOT invent questions. Do NOT repeat any question listed below. "
+        "Do NOT copy answer-key lines into question_text_en. "
         "If none remain, output only the header row.\n\n"
         f"{listed}"
     )
@@ -627,8 +690,8 @@ def _validate_and_fix_row(row: List[str]) -> Optional[List[str]]:
     idx = {name: i for i, name in enumerate(TSV_COLUMNS)}
     row = list(row)  # make a mutable copy
 
-    # Ensure question_text_en is not empty — this is the only hard drop condition
-    if not row[idx["question_text_en"]].strip():
+    question = row[idx["question_text_en"]].strip()
+    if not question or _is_answer_key_stub(question):
         return None
 
     # Fix marks: extract the digit 1-5
@@ -681,7 +744,8 @@ def _schema_retry_directive() -> str:
         "- question_type must be: MCQ, SA, LA, VLA, or Essay.\n"
         "- difficulty must be: Easy, Medium, or Hard.\n"
         "- cognitive_level must be: Remembering, Understanding, Applying, or Analyzing.\n"
-        "- question_text_en must never be empty.\n"
+        "- question_text_en must never be empty and must be the full question "
+        "stem, never only a number or an answer-key line.\n"
         "- correct_answer must never be empty. For 2-5 mark questions also fill "
         "two_to_five_correct_answer with the same full answer text.\n"
         "- Count exactly 16 TAB characters per row.\n\n"
@@ -1308,7 +1372,8 @@ def _extract_units(
 
             piece = _drop_last_row(result.text) if truncated else result.text
             piece, script_rejections = filter_rows_to_source_script(piece, text)
-            malformed_rows += script_rejections
+            piece, stub_rejections = filter_answer_key_stub_rows(piece)
+            malformed_rows += script_rejections + stub_rejections
             if invalid:
                 # Preserve every valid row but never allow a ragged row to
                 # shift question text/options into neighboring columns.
@@ -2161,7 +2226,36 @@ def tsv_to_workbook(tsv_text: str) -> bytes:
     buffer = io.BytesIO()
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
         df.to_excel(writer, sheet_name="Questions", index=False)
+        _format_questions_sheet(writer.sheets["Questions"])
     return buffer.getvalue()
+
+
+_SHEET_COLUMN_WIDTHS = {
+    "board_id": 18, "grade": 8, "subject": 16, "topic": 22, "unit": 22,
+    "question_type": 14, "question_from": 12, "marks": 8, "difficulty": 12,
+    "cognitive_level": 18, "question_text_en": 70, "options": 42,
+    "correct_answer": 42, "easy_explanation": 50, "memory_tip": 40,
+    "two_to_five_options": 42, "two_to_five_correct_answer": 28,
+}
+
+
+def _format_questions_sheet(ws) -> None:
+    """Widen columns and wrap cells so question stems are readable in Excel."""
+    from openpyxl.styles import Alignment
+    from openpyxl.utils import get_column_letter
+
+    wrap = Alignment(wrap_text=True, vertical="top")
+    header = [cell.value for cell in next(ws.iter_rows(min_row=1, max_row=1), [])]
+    for idx, name in enumerate(header, start=1):
+        letter = get_column_letter(idx)
+        ws.column_dimensions[letter].width = _SHEET_COLUMN_WIDTHS.get(
+            str(name or "").strip(), 16,
+        )
+        for cell in ws[letter]:
+            cell.alignment = wrap
+    ws.freeze_panes = "A2"
+    if ws.dimensions:
+        ws.auto_filter.ref = ws.dimensions
 
 
 # Characters Excel forbids in a sheet name, plus Excel's 31-character cap.
@@ -2206,8 +2300,10 @@ def tsv_sheets_to_workbook(sheets: List[tuple]) -> bytes:
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
         if not sheets:
             pd.DataFrame(columns=TSV_COLUMNS).to_excel(writer, sheet_name="Questions", index=False)
+            _format_questions_sheet(writer.sheets["Questions"])
         for subject_name, tsv_text in sheets:
             df = _tsv_text_to_dataframe(tsv_text)
             sheet_name = _sanitize_sheet_name(subject_name, used_names)
             df.to_excel(writer, sheet_name=sheet_name, index=False)
+            _format_questions_sheet(writer.sheets[sheet_name])
     return buffer.getvalue()

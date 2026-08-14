@@ -37,6 +37,7 @@ def test_split_appends_answer_key_to_every_question_window():
     assert len(sections) >= 2
     assert all("Answers" in body or "ANSWERS" in body for _, body in sections)
     assert all("What is X?" in body or "question body" in body for _, body in sections)
+    assert all("Do NOT copy these numbered answer-key lines" in body for _, body in sections)
 
 
 def test_qa_pdf_is_not_treated_as_a_textbook():

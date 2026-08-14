@@ -33,6 +33,28 @@ You must:
 7. Generate TSV output only.
 8. Every question must be ONE ROW only.
 9. Extract EVERY language/script that appears in the PDF. Never translate. Never keep only one language.
+10. question_text_en must be the FULL printed question stem. Never the question number alone. Never the answer-key line.
+
+==================================================
+QUESTION TEXT RULE
+==================================================
+
+question_text_en = the complete question as printed in the Exercises / question paper.
+
+WRONG (these are answers or numbers, not questions):
+- 19. Positive
+- 19. Positiv
+- 20. a) (-2)
+- 21. False
+- 22. True
+- 28. ∞
+- 19.
+
+RIGHT:
+- Copy the full stem, e.g. "State whether the following is true or false: Integers are closed under addition."
+- Keep sub-parts with their parent stem in ONE row, or repeat the parent stem so each row is still a readable question.
+
+If a numbered line in the ANSWERS section is short (True/False, a number, a formula fragment), that line is the ANSWER. Match it to the question with the same number. Do not paste it into question_text_en.
 
 ==================================================
 STRICT NON-NEGOTIABLE RULES
@@ -48,6 +70,8 @@ DO NOT:
 - skip essays
 - skip a language or script that appears in the PDF
 - translate questions, options, or printed answers
+- put an answer-key line into question_text_en
+- put only the question number into question_text_en
 - change wording
 - change order
 - create extra rows
@@ -590,7 +614,7 @@ Extract from BOTH kinds of upload:
    - Questions at the END of the textbook
    - The chapter or book answer key when present
 
-If this content contains both lesson text and an Exercises/Answers block, extract the questions from the Exercises/Answers block. Do not stop after the theory pages.
+If this content contains both lesson text and an Exercises block, extract the questions from the Exercises / question paper. Use any Answers / answer-key block ONLY to fill answer columns. Never treat answer-key lines as questions.
 
 Extract ONLY:
 - questions
@@ -622,9 +646,10 @@ Output is WRONG if you:
 - generate fake options that are not based on printed answers
 - use external knowledge for questions or answers
 - create extra columns
-- split one question into multiple rows
+- split one question into multiple rows without repeating the full question stem
 - write a short easy_explanation (must be 800–2000 characters)
 - write a short memory_tip (must be 500–1200 characters)
+- copy an answer-key line into question_text_en
 
 ==================================================
 VALUES FOR THIS RUN

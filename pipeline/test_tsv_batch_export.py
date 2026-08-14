@@ -117,6 +117,8 @@ def test_each_subject_gets_its_own_sheet_with_its_own_rows():
     ]
     assert physics_questions == ["P-Q1", "P-Q2"]
     assert chemistry_questions == ["C-Q1"]
+    assert wb["Physics"].column_dimensions["K"].width >= 50
+    assert wb["Physics"].cell(2, q_col).alignment.wrap_text is True
 
 
 def test_empty_batch_still_produces_a_valid_workbook():

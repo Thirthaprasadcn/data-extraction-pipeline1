@@ -26,7 +26,9 @@ from pipeline.tsv_extractor import (
     _extract_units,
     _deduplicate_and_limit,
     _invalid_schema_rows,
+    _is_answer_key_stub,
     _merge_tsv,
+    filter_answer_key_stub_rows,
     normalize_mark_columns,
     _resolve_chapter_name,
     _resolve_keys,
@@ -486,3 +488,30 @@ def test_missing_long_answers_are_filled_on_a_follow_up_request():
     row = dict(zip(TSV_COLUMNS, parse_tsv(out.tsv)[1]))
     assert row["correct_answer"] == "Plants make food using sunlight."
     assert row["two_to_five_correct_answer"] == "Plants make food using sunlight."
+
+
+def test_answer_key_lines_are_not_treated_as_questions():
+    assert _is_answer_key_stub("19. False")
+    assert _is_answer_key_stub("20. a) (-2)")
+    assert _is_answer_key_stub("21. True")
+    assert _is_answer_key_stub("28. ∞")
+    assert _is_answer_key_stub("19. Positiv")
+    assert _is_answer_key_stub("27. -101, -102,")
+    assert not _is_answer_key_stub("State whether integers are closed under addition.")
+    assert not _is_answer_key_stub("1. What is an integer?")
+    assert not _is_answer_key_stub("Define osmosis.")
+
+
+def test_answer_key_stub_rows_are_dropped_from_tsv():
+    tsv = f"{HEADER}\n{_row('21. False')}\n{_row('What is an integer?')}"
+    output, rejected = filter_answer_key_stub_rows(tsv)
+    assert rejected == 1
+    questions = [r[TSV_COLUMNS.index("question_text_en")] for r in parse_tsv(output)[1:]]
+    assert questions == ["What is an integer?"]
+
+
+def test_merge_drops_answer_key_stub_rows():
+    tsv = f"{HEADER}\n{_row('20. a) (-2)')}\n{_row('Write two negative integers.')}"
+    merged = _merge_tsv([tsv])
+    questions = [r[TSV_COLUMNS.index("question_text_en")] for r in parse_tsv(merged)[1:]]
+    assert questions == ["Write two negative integers."]
