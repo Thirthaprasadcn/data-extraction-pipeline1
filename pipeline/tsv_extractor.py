@@ -174,8 +174,10 @@ _SYSTEM = (
     "You extract ALL educational content into STRICT TSV. "
     "Output EVERY question found in the PDF — never stop early, never output just a sample. "
     "Header row first, then ALL data rows. No commentary. "
-    "Preserve every source language and script exactly — never translate. "
-    "Extract English, and every other script that appears in the PDF."
+    "Extract only the selected textbook medium. Never translate. "
+    "Never mix English-medium rows with another-medium rows. "
+    "The column name question_text_en is only a field id — put the printed "
+    "script of the selected medium in it."
 )
 
 _SCRIPT_RANGES = {
@@ -218,23 +220,38 @@ def detect_source_language(text: str) -> str:
 
     This is deliberately deterministic and local: the language selection is
     derived independently for every uploaded PDF, so no model response or
-    previous batch can influence it.
+    previous batch can influence it. A non-Latin body wins over Latin
+    headers/footers so a medium-language scan is not classified as English.
     """
     counts = _script_counts(text)
-    code, amount = max(counts.items(), key=lambda item: item[1])
-    return code if amount >= 20 else "auto"
+    latin = counts.get("en", 0)
+    others = {code: amount for code, amount in counts.items() if code != "en"}
+    code, amount = max(others.items(), key=lambda item: item[1])
+    if amount >= 20:
+        return code
+    if latin >= 20:
+        return "en"
+    return "auto"
 
 
-def filter_rows_to_source_script(tsv_text: str, source_text: str) -> tuple[str, int]:
-    """Drop model rows written in a script that never appears in this PDF.
+def filter_rows_to_source_script(
+    tsv_text: str, source_text: str, language: str = "auto",
+) -> tuple[str, int]:
+    """Keep rows that match the selected textbook medium.
 
-    Bilingual papers (for example English + another Indic script) keep rows in
-    every script that is actually printed. A row is removed only when its
-    script is absent from the source text.
+    LANGUAGE=en keeps English-medium questions and drops other-script rows.
+    LANGUAGE=kn (and other codes) keeps that script and drops English-only rows.
+    LANGUAGE=auto uses the dominant script of this PDF, not both.
     """
-    source_scripts = detect_present_scripts(source_text, min_chars=20)
-    if not source_scripts:
-        return tsv_text, 0
+    target = (language or "auto").strip().lower()
+    if target == "auto":
+        target = detect_source_language(source_text)
+    source_scripts: set = set()
+    if target == "auto":
+        source_scripts = detect_present_scripts(source_text, min_chars=20)
+        source_scripts |= detect_present_scripts(source_text, min_chars=8) - {"en"}
+        if not source_scripts:
+            return tsv_text, 0
     rows = parse_tsv(tsv_text)
     if not rows:
         return tsv_text, 0
@@ -247,10 +264,22 @@ def filter_rows_to_source_script(tsv_text: str, source_text: str) -> tuple[str, 
     for row in rows[1:]:
         question = row[question_at] if len(row) > question_at else ""
         row_scripts = detect_present_scripts(question, min_chars=8)
-        if row_scripts and not (row_scripts & source_scripts):
+        row_lang = detect_source_language(question)
+        if target == "en":
+            if row_lang != "en" and any(code != "en" for code in row_scripts):
+                rejected += 1
+                continue
+        elif target != "auto":
+            if row_lang == "en" and target not in row_scripts:
+                rejected += 1
+                continue
+            if row_scripts and target not in row_scripts and row_lang != target:
+                rejected += 1
+                continue
+        elif row_scripts and not (row_scripts & source_scripts):
             rejected += 1
-        else:
-            kept.append(row)
+            continue
+        kept.append(row)
     buf = io.StringIO()
     csv.writer(buf, delimiter="\t", quotechar='"', lineterminator="\n").writerows(kept)
     return buf.getvalue().rstrip("\n"), rejected
@@ -272,8 +301,15 @@ _ANSWER_KEY_BODY_RE = re.compile(
 _QUESTION_CUE_RE = re.compile(
     r"[?]|\b(?:what|why|how|which|who|when|where|define|explain|find|write|"
     r"state|choose|fill|name|give|identify|describe|calculate|prove|show|"
-    r"match|tick|say|classify)\b",
+    r"match|tick|say|classify)\b|"
+    r"ವ್ಯಾಖ್ಯಾನಿಸಿ|ವಿವರಿಸಿ|ಹೆಸರಿಸಿ|ಬರೆಯಿರಿ|ತಿಳಿಸಿ|ಆರಿಸಿ|ತುಂಬಿರಿ|"
+    r"ಏನು|ಯಾವುದು|ಹೇಗೆ|ಏಕೆ|ಯಾರು",
     re.IGNORECASE,
+)
+_INDIC_LETTER_RE = re.compile(r"[\u0900-\u0D7F\u0A00-\u0A7F\u0600-\u06FF]")
+_INDIC_ANSWER_STUB_RE = re.compile(
+    r"^(?:ಸತ್ಯ|ಸುಳ್ಳು|ಹೌದು|ಇಲ್ಲ|ಧನಾತ್ಮಕ|ಋಣಾತ್ಮಕ|"
+    r"सत्य|असत्य|हाँ|नहीं)$",
 )
 
 
@@ -285,6 +321,8 @@ def _is_answer_key_stub(question: str) -> bool:
     stripped = _QUESTION_NUMBER_PREFIX_RE.sub("", text).strip(" .:-")
     if not stripped:
         return True
+    if _INDIC_LETTER_RE.search(stripped):
+        return bool(_INDIC_ANSWER_STUB_RE.match(stripped))
     if _ANSWER_KEY_BODY_RE.match(stripped) and len(stripped) <= 80:
         return True
     if _QUESTION_NUMBER_PREFIX_RE.match(text) and len(stripped) < 18:
@@ -328,8 +366,8 @@ _ANSWER_REQUIRED_DIRECTIVE = (
     "ANSWERS / answer key. That may be a Q&A PDF, the end of a chapter, or the "
     "end of the textbook. Never invent or paraphrase. "
     "Also extract EVERY question from end-of-chapter Exercises, not only from a "
-    "dedicated LBA booklet. Extract every language/script in this content; never "
-    "translate. "
+    "dedicated LBA booklet. Extract only the selected LANGUAGE medium; never "
+    "translate and never mix the other medium into this TSV. "
     "question_text_en must be the FULL printed question stem — never only the "
     "question number, and never the answer-key line (for example '19. False' "
     "or '20. a) (-2)'). Those lines belong in the answer columns. "
@@ -478,6 +516,9 @@ def _stream_call(
         RuntimeError: on API or connection errors.
     """
     import openai  # lazy import
+    from pipeline.pdf_extract import sanitize_extracted_text
+
+    user_prompt = sanitize_extracted_text(user_prompt)
 
     finish_reason: Optional[str] = None
     request: dict = {
@@ -561,9 +602,17 @@ def _merge_tsv(parts: List[str]) -> str:
             positions = [header.index(name) for name in expected]
             for row in rows[1:]:
                 total_input_rows += 1
-                if len(row) == len(header):
-                    merged.append([row[position] for position in positions])
-                    accepted_rows += 1
+                padded = False
+                if 14 <= len(row) < len(header):
+                    row = list(row) + [""] * (len(header) - len(row))
+                    padded = True
+                if len(row) != len(header):
+                    continue
+                remapped = [row[position] for position in positions]
+                if padded and _is_column_shifted(remapped):
+                    continue
+                merged.append(remapped)
+                accepted_rows += 1
             continue
 
         # Accept rows with exact canonical width even without a matching header
@@ -575,6 +624,11 @@ def _merge_tsv(parts: List[str]) -> str:
             if len(row) == width:
                 merged.append(row)
                 accepted_rows += 1
+            elif 14 <= len(row) < width:
+                padded = list(row) + [""] * (width - len(row))
+                if not _is_column_shifted(padded):
+                    merged.append(padded)
+                    accepted_rows += 1
 
     import logging
     logger = logging.getLogger("odee.api")
@@ -597,6 +651,49 @@ def _merge_tsv(parts: List[str]) -> str:
 
     buf = io.StringIO()
     csv.writer(buf, delimiter="\t", quotechar='"', lineterminator="\n").writerows(validated)
+    return buf.getvalue().rstrip("\n")
+
+
+def _repair_model_tsv(tsv_text: str) -> str:
+    """Recover rows the model wrapped without quoting.
+
+    Long easy_explanation / memory_tip cells are often emitted as raw line
+    breaks instead of quoted multiline TSV. csv.reader then treats each
+    physical line as a new 1-column row, which shows up as hundreds of
+    "malformed" rows. Join those wrap lines back into the previous cell,
+    fold extra tabs, and pad a single missing trailing field.
+    """
+    rows = parse_tsv(tsv_text)
+    if not rows:
+        return tsv_text
+    width = len(TSV_COLUMNS)
+    coalesced: List[List[str]] = [list(rows[0])]
+    for row in rows[1:]:
+        row = list(row)
+        prev = coalesced[-1]
+        if len(row) == 1:
+            prev[-1] = prev[-1] + "\n" + row[0]
+            continue
+        if 0 < len(prev) < width and 0 < len(row) < width:
+            if len(prev) + len(row) == width:
+                prev.extend(row)
+                continue
+            if len(prev) + len(row) - 1 == width:
+                prev[-1] = prev[-1] + "\n" + row[0]
+                prev.extend(row[1:])
+                continue
+        coalesced.append(row)
+    repaired: List[List[str]] = []
+    for i, row in enumerate(coalesced):
+        if i > 0 and len(row) > width:
+            row = row[: width - 1] + ["\t".join(row[width - 1 :])]
+        elif i > 0 and 14 <= len(row) < width:
+            padded = row + [""] * (width - len(row))
+            if not _is_column_shifted(padded):
+                row = padded
+        repaired.append(row)
+    buf = io.StringIO()
+    csv.writer(buf, delimiter="\t", quotechar='"', lineterminator="\n").writerows(repaired)
     return buf.getvalue().rstrip("\n")
 
 
@@ -1291,7 +1388,7 @@ def _extract_units(
     )
     per_section_min = (
         max(8, (min_questions + len(tasks) - 1) // len(tasks))
-        if min_questions > 0 and tasks else 0
+        if split_by_mark and min_questions > 0 and tasks else 0
     )
 
     def _one(client, name: str, text: str, band: Optional[str],
@@ -1309,31 +1406,21 @@ def _extract_units(
         # renders a byte-identical prefix; the restriction is appended last so
         # OpenAI's automatic prompt caching can reuse everything before it.
         selection = "All Questions" if band else question_selection
-        present_scripts = sorted(detect_present_scripts(text, min_chars=20))
         if language and language != "auto":
             effective_language = language
-        elif len(present_scripts) == 1:
-            effective_language = present_scripts[0]
         else:
-            effective_language = "auto"
+            effective_language = detect_source_language(text)
         base = render_prompt(
             text, class_value, subject, name, selection, effective_language, board_id,
         )
-        if len(present_scripts) >= 2:
+        if effective_language and effective_language != "auto":
             base += (
-                "\n\nSOURCE SCRIPT CHECK: this PDF section contains these scripts: "
-                f"{', '.join(present_scripts)}. Extract EVERY question in EVERY "
-                "language/script that appears. Never translate. Never drop a "
-                "language. Keep each question and its printed answer in the "
-                "script they were printed in."
-            )
-        elif len(present_scripts) == 1:
-            detected_language = present_scripts[0]
-            base += (
-                "\n\nSOURCE SCRIPT CHECK: this PDF section was detected as "
-                f"LANGUAGE={detected_language}. question_text_en, printed options, "
-                "and answers MUST remain in that source script. Do not translate "
-                "and do not output rows in another script."
+                "\n\nSOURCE SCRIPT CHECK: extract ONLY LANGUAGE="
+                f"{effective_language} from this PDF. question_text_en, printed "
+                "options, and printed answers MUST stay in that medium. Do not "
+                "translate. Do not output the other medium. Latin digits, "
+                "formulas, and SI units may appear inside a question; the stem "
+                "itself must still be the selected medium."
             )
         if band:
             base = f"{base}\n\n{_band_directive(band)}"
@@ -1355,23 +1442,28 @@ def _extract_units(
             result = _stream_call(client, model, max_tokens, prompt, evt if attempt == 0 else None)
             tokens[0] += result.prompt_tokens
             tokens[1] += result.completion_tokens
-            invalid = _invalid_schema_rows(result.text)
-            if invalid:
+            repaired_text = _repair_model_tsv(result.text)
+            invalid = _invalid_schema_rows(repaired_text)
+            if invalid > 5:
                 corrected = _stream_call(
                     client, model, max_tokens,
                     f"{prompt}\n\n{_schema_retry_directive()}",
                 )
                 tokens[0] += corrected.prompt_tokens
                 tokens[1] += corrected.completion_tokens
-                corrected_invalid = _invalid_schema_rows(corrected.text)
+                corrected_text = _repair_model_tsv(corrected.text)
+                corrected_invalid = _invalid_schema_rows(corrected_text)
                 if corrected_invalid <= invalid:
                     result = corrected
+                    repaired_text = corrected_text
                     invalid = corrected_invalid
             malformed_rows += invalid
             truncated = result.truncated
 
-            piece = _drop_last_row(result.text) if truncated else result.text
-            piece, script_rejections = filter_rows_to_source_script(piece, text)
+            piece = _drop_last_row(repaired_text) if truncated else repaired_text
+            piece, script_rejections = filter_rows_to_source_script(
+                piece, text, language=effective_language,
+            )
             piece, stub_rejections = filter_answer_key_stub_rows(piece)
             malformed_rows += script_rejections + stub_rejections
             if invalid:
@@ -2236,6 +2328,7 @@ _SHEET_COLUMN_WIDTHS = {
     "cognitive_level": 18, "question_text_en": 70, "options": 42,
     "correct_answer": 42, "easy_explanation": 50, "memory_tip": 40,
     "two_to_five_options": 42, "two_to_five_correct_answer": 28,
+    "diagram_url": 50,
 }
 
 

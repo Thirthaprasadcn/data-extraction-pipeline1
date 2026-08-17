@@ -33,7 +33,7 @@ def test_bilingual_source_reports_every_printed_script():
     assert detect_present_scripts(source, min_chars=20) == {"en", "kn"}
 
 
-def test_bilingual_pdf_keeps_every_printed_script():
+def test_kannada_medium_keeps_only_kannada_rows():
     source = (
         "This is an English textbook question and answer. " * 3
         + "ಇದು ಕನ್ನಡ ಪಠ್ಯಪುಸ್ತಕದ ಪ್ರಶ್ನೆ ಮತ್ತು ಉತ್ತರವಾಗಿದೆ।" * 3
@@ -41,13 +41,26 @@ def test_bilingual_pdf_keeps_every_printed_script():
     output, rejected = filter_rows_to_source_script(
         _tsv("What should you always do?", "ನೀವು ಯಾವಾಗಲೂ ಏನು ಮಾಡಬೇಕು?"),
         source,
+        language="kn",
     )
-    assert rejected == 0
-    rows = parse_tsv(output)
-    assert len(rows) == 3
-    questions = {row[TSV_COLUMNS.index("question_text_en")] for row in rows[1:]}
-    assert "What should you always do?" in questions
-    assert "ನೀವು ಯಾವಾಗಲೂ ಏನು ಮಾಡಬೇಕು?" in questions
+    assert rejected == 1
+    questions = {row[TSV_COLUMNS.index("question_text_en")] for row in parse_tsv(output)[1:]}
+    assert questions == {"ನೀವು ಯಾವಾಗಲೂ ಏನು ಮಾಡಬೇಕು?"}
+
+
+def test_english_medium_keeps_only_english_rows():
+    source = (
+        "This is an English textbook question and answer. " * 3
+        + "ಇದು ಕನ್ನಡ ಪಠ್ಯಪುಸ್ತಕದ ಪ್ರಶ್ನೆ ಮತ್ತು ಉತ್ತರವಾಗಿದೆ।" * 3
+    )
+    output, rejected = filter_rows_to_source_script(
+        _tsv("What should you always do?", "ನೀವು ಯಾವಾಗಲೂ ಏನು ಮಾಡಬೇಕು?"),
+        source,
+        language="en",
+    )
+    assert rejected == 1
+    questions = {row[TSV_COLUMNS.index("question_text_en")] for row in parse_tsv(output)[1:]}
+    assert questions == {"What should you always do?"}
 
 
 def test_absent_script_row_is_rejected():
@@ -72,6 +85,20 @@ def test_devanagari_row_is_kept_for_devanagari_pdf():
     output, rejected = filter_rows_to_source_script(
         _tsv("प्रकाश संश्लेषण क्या है?"),
         "यह हिंदी पाठ्यपुस्तक का प्रश्न और उत्तर है। प्रकाश संश्लेषण पौधों में होता है।" * 3,
+    )
+    assert rejected == 0
+    assert len(parse_tsv(output)) == 2
+
+
+def test_sparse_indic_page_still_keeps_indic_question_rows():
+    """English headers plus a little printed script must not drop that script."""
+    source = (
+        "KARNATAKA TEXTBOOK SOCIETY CLASS 7 SCIENCE PAGE 12 " * 2
+        + "ಧನಾತ್ಮಕ ಸಂಖ್ಯೆ ಎಂದರೇನು ಋಣಾತ್ಮಕ ಸಂಖ್ಯೆಗಳು"
+    )
+    output, rejected = filter_rows_to_source_script(
+        _tsv("ಧನಾತ್ಮಕ ಸಂಖ್ಯೆ ಎಂದರೇನು?"),
+        source,
     )
     assert rejected == 0
     assert len(parse_tsv(output)) == 2

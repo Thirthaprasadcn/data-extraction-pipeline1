@@ -1,6 +1,7 @@
 "use client";
 
 import { Fragment, useEffect, useRef, useState } from "react";
+import { tableFromTsv, workbookFromTables } from "../lib/xlsx";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE ?? "http://localhost:8000";
 
@@ -25,29 +26,30 @@ type Cfg = {
 };
 
 const LANGUAGE_LABELS: Record<string, string> = {
-  auto: "Auto-detect (every language in the PDF)",
-  en: "English", kn: "Kannada", hi: "Hindi", ta: "Tamil", te: "Telugu",
+  auto: "Auto-detect (printed medium)",
+  en: "English medium — all subjects",
+  kn: "Kannada medium — all subjects",
+  hi: "Hindi medium",
+  ta: "Tamil", te: "Telugu",
   mr: "Marathi", ur: "Urdu", sa: "Sanskrit", ml: "Malayalam", bn: "Bengali",
   gu: "Gujarati", pa: "Punjabi", or: "Odia", as: "Assamese",
 };
 
+const SCHOOL_SUBJECTS = [
+  "Kannada", "English", "Hindi", "Mathematics", "Science", "Social Science", "Sanskrit",
+];
+
 const FALLBACK_LEVELS: Level[] = [
-  { id: "CLASS5", label: "Class 5", board_id: "KARNATAKA_STATE", grade: "5",
-    subjects: ["English", "Kannada", "Hindi", "Mathematics", "Science", "Social Science", "Sanskrit"] },
-  { id: "CLASS6", label: "Class 6", board_id: "KARNATAKA_STATE", grade: "6",
-    subjects: ["English", "Kannada", "Hindi", "Mathematics", "Science", "Social Science", "Sanskrit"] },
-  { id: "CLASS7", label: "Class 7", board_id: "KARNATAKA_STATE", grade: "7",
-    subjects: ["English", "Kannada", "Hindi", "Mathematics", "Science", "Social Science", "Sanskrit"] },
-  { id: "CLASS8", label: "Class 8", board_id: "KARNATAKA_STATE", grade: "8",
-    subjects: ["Science", "Mathematics", "Social Science", "English", "Kannada", "Hindi", "Sanskrit"] },
-  { id: "CLASS9", label: "Class 9", board_id: "KARNATAKA_STATE", grade: "9",
-    subjects: ["Science", "Mathematics", "Social Science", "English", "Kannada", "Hindi", "Sanskrit"] },
-  { id: "SSLC", label: "SSLC — Class 10", board_id: "KARNATAKA_STATE", grade: "10",
-    subjects: ["Science", "Mathematics", "Social Science", "English", "Kannada", "Hindi", "Sanskrit"] },
+  { id: "CLASS5", label: "Class 5", board_id: "KARNATAKA_STATE", grade: "5", subjects: SCHOOL_SUBJECTS },
+  { id: "CLASS6", label: "Class 6", board_id: "KARNATAKA_STATE", grade: "6", subjects: SCHOOL_SUBJECTS },
+  { id: "CLASS7", label: "Class 7", board_id: "KARNATAKA_STATE", grade: "7", subjects: SCHOOL_SUBJECTS },
+  { id: "CLASS8", label: "Class 8", board_id: "KARNATAKA_STATE", grade: "8", subjects: SCHOOL_SUBJECTS },
+  { id: "CLASS9", label: "Class 9", board_id: "KARNATAKA_STATE", grade: "9", subjects: SCHOOL_SUBJECTS },
+  { id: "SSLC", label: "SSLC — Class 10", board_id: "KARNATAKA_STATE", grade: "10", subjects: SCHOOL_SUBJECTS },
   { id: "PUC1", label: "1st PUC — Class 11", board_id: "KARNATAKA_PUC", grade: "11",
-    subjects: ["Physics", "Chemistry", "Mathematics", "Biology", "Accountancy", "Business Studies", "Economics", "Computer Science", "Statistics", "History", "Political Science", "Kannada", "English"] },
+    subjects: ["Physics", "Chemistry", "Mathematics", "Biology", "Accountancy", "Business Studies", "Economics", "Computer Science", "Statistics", "History", "Political Science", "Kannada", "English", "Hindi"] },
   { id: "PUC2", label: "2nd PUC — Class 12", board_id: "KARNATAKA_PUC", grade: "12",
-    subjects: ["Physics", "Chemistry", "Mathematics", "Biology", "Accountancy", "Business Studies", "Economics", "Computer Science", "Statistics", "History", "Political Science", "Kannada", "English"] },
+    subjects: ["Physics", "Chemistry", "Mathematics", "Biology", "Accountancy", "Business Studies", "Economics", "Computer Science", "Statistics", "History", "Political Science", "Kannada", "English", "Hindi"] },
 ];
 
 export default function Home() {
@@ -66,7 +68,8 @@ export default function Home() {
       <header className="mb-5">
         <h1 className="text-2xl font-semibold tracking-tight">ODEE Content Extractor</h1>
         <p className="mt-1 text-sm text-muted">
-          Upload chapter PDFs in batches and extract structured question data. Download as Excel.
+          Extract Kannada-medium textbooks in Kannada and English-medium textbooks in English.
+          Medium is independent of subject — do not mix the two.
         </p>
         {apiUp === false && (
           <div className="mt-3 rounded-lg border border-red-300 bg-red-50 px-4 py-2 text-sm text-red-700 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300">
@@ -309,6 +312,10 @@ function TsvMode({ cfg }: { cfg: Cfg | null }) {
   const tsvLanguages = cfg?.tsv_languages ?? ["auto", "en", "kn", "hi", "ta", "te", "mr", "ur", "sa", "ml", "bn", "gu", "pa", "or", "as"];
   const models = cfg?.tsv_models ?? ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1"];
   const activeLevel = levels.find((l) => l.id === levelId) ?? levels[0];
+  const settingsLocked = batchFiles.some((f) => f.status === "running");
+  const subjectChoices = activeLevel.subjects.includes(subject)
+    ? activeLevel.subjects
+    : [subject, ...activeLevel.subjects];
 
   function onLevelChange(id: string) {
     setLevelId(id);
@@ -377,7 +384,10 @@ function TsvMode({ cfg }: { cfg: Cfg | null }) {
   /* --------------------------------------------------------------- */
 
   function addBatchFiles(incoming: FileList | File[]) {
+    if (batchRunning) return;
     const pdfs = Array.from(incoming).filter((f) => f.name.toLowerCase().endsWith(".pdf"));
+    if (!pdfs.length) return;
+    setBatchProgress(null);
     setBatchFiles((prev) => {
       // Once the previous queue is complete, a new selection starts a fresh
       // batch. This prevents persisted results from an earlier upload being
@@ -411,6 +421,7 @@ function TsvMode({ cfg }: { cfg: Cfg | null }) {
 
   function clearBatchFiles() {
     setBatchFiles([]);
+    setBatchProgress(null);
   }
 
   function updateBatchChapter(id: string, value: string) {
@@ -421,25 +432,21 @@ function TsvMode({ cfg }: { cfg: Cfg | null }) {
     stopRequested.current = true;
   }
 
-  /** Builds one chapter's own .xlsx via /api/export_tsv and triggers its
-   *  download — called only when the user clicks "Download" on a file they've
-   *  reviewed, never automatically. Returns the filename used. */
-  async function saveChapterAsFile(tsvText: string, chapterName: string): Promise<string> {
-    const res = await fetch(`${API_BASE}/api/export_tsv`, {
-      method: "POST",
-      headers: authHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({ tsv: tsvText, subject, chapter: chapterName, class_value: classValue }),
-    });
-    if (!res.ok) throw new Error(await readError(res));
-    const filename = buildExportFilename(subject, chapterName, classValue, "xlsx");
-    triggerDownload(await res.blob(), filename);
-    return filename;
+  function chapterWorkbook(bf: BatchFile): Blob {
+    if (bf.columns && bf.columns.length > 0) {
+      return workbookFromTables([{ name: "Questions", columns: bf.columns, rows: bf.rows ?? [] }]);
+    }
+    if (bf.tsv) {
+      const table = tableFromTsv(bf.tsv);
+      return workbookFromTables([{ name: "Questions", ...table }]);
+    }
+    throw new Error("nothing to download — extract the chapter first");
   }
 
-  async function downloadBatchFile(bf: BatchFile) {
-    if (!bf.tsv) return;
+  function downloadBatchFile(bf: BatchFile) {
+    const filename = buildExportFilename(subject, bf.chapter, classValue, "xlsx");
     try {
-      const filename = await saveChapterAsFile(bf.tsv, bf.chapter);
+      triggerDownload(chapterWorkbook(bf), filename);
       pushNotice("success", `⬇️ ${filename} downloaded`);
     } catch (e) {
       pushNotice("error", `${bf.sourceName}: could not save the Excel file — ${e instanceof Error ? e.message : String(e)}`);
@@ -470,11 +477,12 @@ function TsvMode({ cfg }: { cfg: Cfg | null }) {
     // A run owns only the PDFs in its current queue. Never seed it with TSV
     // from a previous run for the same subject.
     const collected: SubjectEntry[] = [];
-    setBatchProgress({ done: 0, total: queue.length });
+    setBatchProgress({ done: 1, total: queue.length });
 
     for (let i = 0; i < queue.length; i++) {
       if (stopRequested.current) break;
       const bf = queue[i];
+      setBatchProgress({ done: i + 1, total: queue.length });
       setBatchFiles((prev) => prev.map((f) => (f.id === bf.id ? { ...f, status: "running" } : f)));
       try {
         const res = await fetch(`${API_BASE}/api/extract_tsv`, {
@@ -510,20 +518,19 @@ function TsvMode({ cfg }: { cfg: Cfg | null }) {
     setBatchProgress(null);
   }
 
-  async function downloadCombinedWorkbook() {
-    const sheets = Object.entries(subjectSheets).map(([subj, entries]) => ({
-      subject: subj, tsvs: entries.map((e) => e.tsv),
-    }));
-    if (sheets.length === 0) return;
+  function downloadCombinedWorkbook() {
+    const tables = Object.entries(subjectSheets).map(([subj, entries]) => {
+      const parsed = entries.map((entry) => tableFromTsv(entry.tsv));
+      const columns = parsed.find((table) => table.columns.length > 0)?.columns ?? [];
+      return { name: subj, columns, rows: parsed.flatMap((table) => table.rows) };
+    }).filter((sheet) => sheet.columns.length > 0);
+    if (tables.length === 0) {
+      setError("Nothing to download yet — extract at least one chapter first.");
+      return;
+    }
     try {
-      const res = await fetch(`${API_BASE}/api/export_tsv_batch`, {
-        method: "POST",
-        headers: authHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify({ sheets, class_value: classValue }),
-      });
-      if (!res.ok) { setError(await readError(res)); return; }
       const label = classValue.trim() ? `Class${classValue.trim()}` : "combined";
-      triggerDownload(await res.blob(), `${label}_questions_by_subject.xlsx`);
+      triggerDownload(workbookFromTables(tables), `${label}_questions_by_subject.xlsx`);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
@@ -537,17 +544,16 @@ function TsvMode({ cfg }: { cfg: Cfg | null }) {
     return buildExportFilename(subject, chapter, classValue, ext);
   }
 
-  async function downloadExcel() {
+  function downloadExcel() {
     if (!result) return;
-    const res = await fetch(`${API_BASE}/api/export_tsv`, {
-      method: "POST",
-      headers: authHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({
-        tsv: result.tsv, subject, chapter, class_value: classValue,
-      }),
-    });
-    if (!res.ok) { setError(await readError(res)); return; }
-    triggerDownload(await res.blob(), exportName("xlsx"));
+    try {
+      const table = result.columns?.length
+        ? { name: "Questions", columns: result.columns, rows: result.rows ?? [] }
+        : { name: "Questions", ...tableFromTsv(result.tsv) };
+      triggerDownload(workbookFromTables([table]), exportName("xlsx"));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
   }
 
   function downloadTsv() {
@@ -568,19 +574,28 @@ function TsvMode({ cfg }: { cfg: Cfg | null }) {
         </h2>
         <div className="space-y-3">
           <Field label="Level / Board">
-            <select className="input" value={levelId} onChange={(e) => onLevelChange(e.target.value)} disabled={batchRunning}>
+            <select className="input" value={levelId} onChange={(e) => onLevelChange(e.target.value)} disabled={settingsLocked}>
               {levels.map((l) => <option key={l.id} value={l.id}>{l.label}</option>)}
             </select>
           </Field>
           <div className="grid grid-cols-2 gap-3">
-            <Field label="Class"><input className="input" value={classValue} onChange={(e) => onClassChange(e.target.value)} disabled={batchRunning} /></Field>
+            <Field label="Class">
+              <select className="input" value={classValue} onChange={(e) => onClassChange(e.target.value)} disabled={settingsLocked}>
+                {levels.map((l) => <option key={l.id} value={l.grade}>{l.grade}</option>)}
+              </select>
+            </Field>
             <Field label="Subject">
-              <input className="input" list="subject-presets" value={subject} onChange={(e) => setSubject(e.target.value)} disabled={batchRunning} />
-              <datalist id="subject-presets">
-                {activeLevel.subjects.map((s) => <option key={s} value={s} />)}
-              </datalist>
+              <select className="input" value={subject} onChange={(e) => setSubject(e.target.value)} disabled={settingsLocked}>
+                {subjectChoices.map((s) => <option key={s} value={s}>{s}</option>)}
+              </select>
             </Field>
           </div>
+          <Field label="Textbook medium">
+            <select className="input" value={language} onChange={(e) => setLanguage(e.target.value)} disabled={settingsLocked}>
+              {tsvLanguages.map((l) => <option key={l} value={l}>{LANGUAGE_LABELS[l] ?? l}</option>)}
+            </select>
+            <p className="mt-1 text-xs text-muted">Kannada-medium PDFs extract in Kannada only. English-medium PDFs extract in English only. Do not leave this on Auto if you know the medium.</p>
+          </Field>
 
           {uploadMode === "single" && (
             <Field label="Chapter name"><input className="input" placeholder="e.g. Company Accounts" value={chapter} onChange={(e) => setChapter(e.target.value)} /></Field>
@@ -598,12 +613,6 @@ function TsvMode({ cfg }: { cfg: Cfg | null }) {
               ]).map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
             </select>
             <p className="mt-1 text-xs text-muted"><strong>Maximum</strong> splits the PDF into page sections, uses every configured API key, then merges and removes duplicates. <strong>Fast</strong> may return fewer questions.</p>
-          </Field>
-          <Field label="Content language">
-            <select className="input" value={language} onChange={(e) => setLanguage(e.target.value)}>
-              {tsvLanguages.map((l) => <option key={l} value={l}>{LANGUAGE_LABELS[l] ?? l}</option>)}
-            </select>
-            <p className="mt-1 text-xs text-muted">Leave on Auto-detect to extract every language in the PDF (English, Kannada, Hindi, Tamil, and any other script that appears) without translating. A specific choice only sets the language of explanations &amp; tips.</p>
           </Field>
           <hr className="border-border" />
           <Field label="Model">
@@ -656,8 +665,8 @@ function TsvMode({ cfg }: { cfg: Cfg | null }) {
               </button>
               {result && (
                 <>
-                  <button onClick={downloadExcel} className="rounded-lg border border-border bg-card px-5 py-2.5 text-sm font-semibold shadow-sm transition hover:border-brand">⬇️ Excel (.xlsx)</button>
-                  <button onClick={downloadTsv} className="rounded-lg border border-border bg-card px-5 py-2.5 text-sm font-semibold shadow-sm transition hover:border-brand">⬇️ TSV</button>
+                  <button type="button" onClick={downloadExcel} className="rounded-lg border border-border bg-card px-5 py-2.5 text-sm font-semibold shadow-sm transition hover:border-brand">⬇️ Excel (.xlsx)</button>
+                  <button type="button" onClick={downloadTsv} className="rounded-lg border border-border bg-card px-5 py-2.5 text-sm font-semibold shadow-sm transition hover:border-brand">⬇️ TSV</button>
                   <button onClick={clearResult} className="rounded-lg border border-border bg-card px-4 py-2.5 text-sm font-medium text-muted shadow-sm transition hover:border-red-400 hover:text-red-500">Clear</button>
                 </>
               )}
@@ -667,7 +676,6 @@ function TsvMode({ cfg }: { cfg: Cfg | null }) {
           <BatchPanel
             batchFiles={batchFiles}
             batchRunning={batchRunning}
-            batchProgress={batchProgress}
             subjectSheets={subjectSheets}
             currentSubject={subject}
             viewingId={viewingId}
@@ -764,7 +772,7 @@ function TsvMode({ cfg }: { cfg: Cfg | null }) {
         )}
 
         {uploadMode === "single" && !result && !loading && (
-          <p className="text-sm text-muted">Upload a questions-and-answers PDF or a textbook chapter (end-of-chapter exercises and answer keys are both extracted). Questions in every language in the PDF are kept. Fill the chapter details, then click <strong>Extract to TSV</strong>.</p>
+          <p className="text-sm text-muted">Upload a questions-and-answers PDF or a textbook chapter (end-of-chapter exercises and answer keys are both extracted). Set <strong>Textbook medium</strong> to Kannada or English so the extract stays in that language. Fill the chapter details, then click <strong>Extract to TSV</strong>.</p>
         )}
       </main>
       </div>
@@ -788,13 +796,12 @@ const STATUS_LABEL: Record<BatchFile["status"], string> = {
 };
 
 function BatchPanel({
-  batchFiles, batchRunning, batchProgress, subjectSheets, currentSubject, viewingId,
+  batchFiles, batchRunning, subjectSheets, currentSubject, viewingId,
   onAddFiles, onRemoveFile, onChapterChange, onRun, onStop, onClearFiles,
   onToggleView, onDownloadFile, onDownloadCombined, onClearCombined,
 }: {
   batchFiles: BatchFile[];
   batchRunning: boolean;
-  batchProgress: { done: number; total: number } | null;
   subjectSheets: Record<string, SubjectEntry[]>;
   currentSubject: string;
   viewingId: string | null;
@@ -814,15 +821,26 @@ function BatchPanel({
   const doneCount = batchFiles.filter((f) => f.status === "done").length;
   const errorCount = batchFiles.filter((f) => f.status === "error").length;
   const runnableCount = batchFiles.filter((f) => f.status !== "done" && !!f.file).length;
+  const total = batchFiles.length;
+  const runningAt = batchFiles.findIndex((f) => f.status === "running");
+  const finished = doneCount + errorCount;
+  const current = runningAt >= 0
+    ? runningAt + 1
+    : Math.min(finished + 1, Math.max(total, 1));
+  const extractLabel = batchRunning
+    ? (total > 0 ? `Extracting ${current}/${total}` : "Extracting…")
+    : `🔎 Extract all (${total})`;
 
   return (
     <div className="space-y-5">
       <div
-        onDragOver={(e) => { e.preventDefault(); setDrag(true); }}
+        onDragOver={(e) => { e.preventDefault(); if (!batchRunning) setDrag(true); }}
         onDragLeave={() => setDrag(false)}
-        onDrop={(e) => { e.preventDefault(); setDrag(false); if (e.dataTransfer.files?.length) onAddFiles(e.dataTransfer.files); }}
-        onClick={() => inputRef.current?.click()}
-        className={`cursor-pointer rounded-xl border-2 border-dashed p-8 text-center transition ${drag ? "border-brand bg-brand/5" : "border-border bg-card"}`}
+        onDrop={(e) => { e.preventDefault(); setDrag(false); if (!batchRunning && e.dataTransfer.files?.length) onAddFiles(e.dataTransfer.files); }}
+        onClick={() => { if (!batchRunning) inputRef.current?.click(); }}
+        className={`rounded-xl border-2 border-dashed p-8 text-center transition ${
+          batchRunning ? "cursor-not-allowed opacity-60" : "cursor-pointer"
+        } ${drag ? "border-brand bg-brand/5" : "border-border bg-card"}`}
       >
         <input
           ref={inputRef} type="file" accept="application/pdf" multiple hidden
@@ -839,9 +857,7 @@ function BatchPanel({
           onClick={onRun} disabled={batchRunning || runnableCount === 0}
           className="rounded-lg bg-brand px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
         >
-          {batchRunning
-            ? `Extracting ${batchProgress ? `${batchProgress.done}/${batchProgress.total}` : "…"}`
-            : `🔎 Extract all (${batchFiles.length})`}
+          {extractLabel}
         </button>
         {batchRunning && (
           <button onClick={onStop} className="rounded-lg border border-red-300 bg-card px-4 py-2.5 text-sm font-medium text-red-600 shadow-sm transition hover:border-red-400">
@@ -920,6 +936,7 @@ function BatchPanel({
                             {viewingId === bf.id ? "Hide" : "View"}
                           </button>
                           <button
+                            type="button"
                             onClick={() => onDownloadFile(bf)}
                             className="mr-3 text-xs font-medium text-brand hover:opacity-80"
                           >
@@ -952,6 +969,7 @@ function BatchPanel({
                             <strong>{bf.chapter}</strong> — {bf.count} question{bf.count === 1 ? "" : "s"}
                           </p>
                           <button
+                            type="button"
                             onClick={() => onDownloadFile(bf)}
                             className="rounded-lg bg-brand px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition hover:opacity-90"
                           >
@@ -1018,7 +1036,7 @@ function CombinedSheetsPanel({
       <div className="flex items-center justify-between">
         <h3 className="text-sm font-semibold">Combined workbook so far</h3>
         <div className="flex gap-2">
-          <button onClick={onDownload} className="rounded-lg bg-brand px-4 py-1.5 text-xs font-semibold text-white shadow-sm transition hover:opacity-90">
+          <button type="button" onClick={onDownload} className="rounded-lg bg-brand px-4 py-1.5 text-xs font-semibold text-white shadow-sm transition hover:opacity-90">
             ⬇️ Download combined Excel
           </button>
           <button onClick={onClear} className="rounded-lg border border-border px-3 py-1.5 text-xs font-medium text-muted transition hover:border-red-400 hover:text-red-500">
@@ -1072,6 +1090,26 @@ function Toasts({ items, onDismiss }: { items: Notice[]; onDismiss: (id: string)
   );
 }
 
+function DiagramCell({ value }: { value: string }) {
+  const parts = value.split(/\s+/);
+  const urls = parts.filter((part) => /^https?:\/\//i.test(part));
+  const rest = parts.filter((part) => !/^https?:\/\//i.test(part)).join(" ").trim();
+  if (urls.length === 0) {
+    return <div className="whitespace-pre-wrap break-words">{value}</div>;
+  }
+  return (
+    <div className="space-y-2">
+      {urls.map((url) => (
+        <div key={url} className="space-y-1">
+          <img src={url} alt="Answer diagram" className="max-h-48 max-w-xs rounded border border-border bg-white object-contain" />
+          <a href={url} target="_blank" rel="noreferrer" className="block break-all text-xs text-brand hover:underline">{url}</a>
+        </div>
+      ))}
+      {rest ? <div className="whitespace-pre-wrap break-words">{rest}</div> : null}
+    </div>
+  );
+}
+
 function TsvTable({ columns, rows }: { columns: string[]; rows: Record<string, string>[] }) {
   if (rows.length === 0) return <p className="text-sm text-muted">No rows.</p>;
   return (
@@ -1085,7 +1123,12 @@ function TsvTable({ columns, rows }: { columns: string[]; rows: Record<string, s
             <tr key={i} className="border-b border-border/60 align-top last:border-0">
               {columns.map((c) => (
                 <td key={c} className={`px-3 py-2 ${c === "question_text_en" ? "min-w-[28rem] max-w-2xl" : "max-w-xs"}`}>
-                  <div className="whitespace-pre-wrap break-words">{row[c] ?? ""}</div>
+                  {(c === "diagram_url" || c === "correct_answer" || c === "two_to_five_correct_answer")
+                    && /https?:\/\//i.test(row[c] || "") ? (
+                    <DiagramCell value={row[c]} />
+                  ) : (
+                    <div className="whitespace-pre-wrap break-words">{row[c] ?? ""}</div>
+                  )}
                 </td>
               ))}
             </tr>
@@ -1151,9 +1194,20 @@ async function readError(res: Response): Promise<string> {
 }
 
 function triggerDownload(blob: Blob, filename: string) {
+  if (!blob || blob.size === 0) {
+    throw new Error("The download was empty. Try again.");
+  }
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
-  a.href = url; a.download = filename;
-  document.body.appendChild(a); a.click(); a.remove();
-  URL.revokeObjectURL(url);
+  a.href = url;
+  a.download = filename || "questions.xlsx";
+  a.rel = "noopener";
+  a.style.display = "none";
+  document.body.appendChild(a);
+  a.click();
+  // Chrome reads the blob asynchronously; revoking immediately cancels the save.
+  window.setTimeout(() => {
+    a.remove();
+    URL.revokeObjectURL(url);
+  }, 4000);
 }

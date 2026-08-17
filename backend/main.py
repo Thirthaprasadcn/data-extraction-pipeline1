@@ -41,12 +41,24 @@ import urllib.parse
 import uuid
 from typing import List
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
-from pipeline.pdf_extract import extract_pdf_text, split_pdf_into_sections, _fast_text_pypdf
+from pipeline.pdf_extract import (
+    _fast_text_pypdf,
+    extract_pdf_text,
+    sanitize_extracted_text,
+    split_pdf_into_sections,
+)
+from pipeline.pdf_images import (
+    DIAGRAM_COLUMN,
+    attach_diagram_links,
+    diagram_dir,
+    extract_pdf_images,
+    is_safe_diagram_name,
+)
 from pipeline.ingester import _extract_text_layer
 from pipeline.tsv_extractor import (
     TSV_COLUMNS,
@@ -162,7 +174,11 @@ def log_event(event: str, **fields) -> None:
     the platform's log aggregator.
     """
     if _LOG_JSON:
-        logger.info(json.dumps({"event": event, **fields}, default=str))
+        safe = {
+            k: sanitize_extracted_text(v) if isinstance(v, str) else v
+            for k, v in fields.items()
+        }
+        logger.info(json.dumps({"event": event, **safe}, default=str))
     else:
         logger.info("%s %s", event, " ".join(f"{k}={v}" for k, v in fields.items()))
 
@@ -359,14 +375,11 @@ TSV_MODELS = [
     "gpt-4.1",        # largest output ceiling
 ]
 
-# Subject lists by level range.
-_MIDDLE_SCHOOL_SUBJECTS = [
-    "English", "Kannada", "Hindi", "Mathematics", "Science",
-    "Social Science", "Sanskrit",
-]
-_HIGH_SCHOOL_SUBJECTS = [
-    "Science", "Mathematics", "Social Science", "English", "Kannada",
-    "Hindi", "Sanskrit",
+# Subject lists by level. Every school subject is offered in both English
+# medium and Kannada medium — medium is chosen separately in the UI.
+_SCHOOL_SUBJECTS = [
+    "Kannada", "English", "Hindi", "Mathematics", "Science", "Social Science",
+    "Sanskrit",
 ]
 _PUC_SUBJECTS = [
     "Physics", "Chemistry", "Mathematics", "Biology", "Electronics",
@@ -378,17 +391,17 @@ _PUC_SUBJECTS = [
 # Level presets — from 5th standard to 2nd PUC.
 LEVELS = [
     {"id": "CLASS5", "label": "Class 5", "board_id": "KARNATAKA_STATE",
-     "grade": "5", "subjects": _MIDDLE_SCHOOL_SUBJECTS},
+     "grade": "5", "subjects": _SCHOOL_SUBJECTS},
     {"id": "CLASS6", "label": "Class 6", "board_id": "KARNATAKA_STATE",
-     "grade": "6", "subjects": _MIDDLE_SCHOOL_SUBJECTS},
+     "grade": "6", "subjects": _SCHOOL_SUBJECTS},
     {"id": "CLASS7", "label": "Class 7", "board_id": "KARNATAKA_STATE",
-     "grade": "7", "subjects": _MIDDLE_SCHOOL_SUBJECTS},
+     "grade": "7", "subjects": _SCHOOL_SUBJECTS},
     {"id": "CLASS8", "label": "Class 8", "board_id": "KARNATAKA_STATE",
-     "grade": "8", "subjects": _HIGH_SCHOOL_SUBJECTS},
+     "grade": "8", "subjects": _SCHOOL_SUBJECTS},
     {"id": "CLASS9", "label": "Class 9", "board_id": "KARNATAKA_STATE",
-     "grade": "9", "subjects": _HIGH_SCHOOL_SUBJECTS},
+     "grade": "9", "subjects": _SCHOOL_SUBJECTS},
     {"id": "SSLC", "label": "SSLC — Class 10", "board_id": "KARNATAKA_STATE",
-     "grade": "10", "subjects": _HIGH_SCHOOL_SUBJECTS},
+     "grade": "10", "subjects": _SCHOOL_SUBJECTS},
     {"id": "PUC1", "label": "1st PUC — Class 11", "board_id": "KARNATAKA_PUC",
      "grade": "11", "subjects": _PUC_SUBJECTS},
     {"id": "PUC2", "label": "2nd PUC — Class 12", "board_id": "KARNATAKA_PUC",
@@ -403,6 +416,7 @@ _OCR_DEPENDENCY_ERRORS = {
     "PDFPageCountError",
     "PDFPopplerTimeoutError",
     "TesseractNotFoundError",
+    "TesseractError",
 }
 
 _OCR_MISSING_DETAIL = (
@@ -413,6 +427,28 @@ _OCR_MISSING_DETAIL = (
     "them. On Windows: install poppler and Tesseract-OCR, then set "
     "POPPLER_PATH, TESSERACT_CMD and OCR_LANG in .env."
 )
+
+_OCR_RUNTIME_DETAIL = (
+    "This PDF is a scan, so it needs OCR. The file itself is fine, but "
+    "Tesseract could not read it. Check TESSERACT_CMD, TESSDATA_PREFIX, and "
+    "that the language pack for this textbook is installed (for example kan "
+    "for Kannada-medium books)."
+)
+
+
+def _is_ocr_failure(exc: BaseException) -> bool:
+    seen = []
+    current = exc
+    while current is not None and current not in seen:
+        seen.append(current)
+        name = type(current).__name__
+        if name in _OCR_DEPENDENCY_ERRORS:
+            return True
+        lowered = f"{name} {current}".lower()
+        if "tesseract" in lowered or "traineddata" in lowered or "poppler" in lowered:
+            return True
+        current = current.__cause__ or current.__context__
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -480,10 +516,10 @@ def detect_metadata_from_text(text: str) -> dict:
     SUBJECT_PATTERNS = [
         (r'\bphysics\b', 'Physics'),
         (r'\bchemistry\b', 'Chemistry'),
-        (r'\bmathematics\b', 'Mathematics'),
+        (r'\bmathematics\b|\bmaths\b|\u0c97\u0ca3\u0cbf\u0ca4', 'Mathematics'),
         (r'\bbiology\b', 'Biology'),
-        (r'\bscience\b(?!\s+(?:social|political))', 'Science'),
-        (r'\bsocial\s+science\b', 'Social Science'),
+        (r'\bscience\b(?!\s+(?:social|political))|\u0cb5\u0cbf\u0c9c\u0ccd\u0c9e\u0cbe\u0ca8', 'Science'),
+        (r'\bsocial\s+science\b|\bsocial\b|\u0cb8\u0cae\u0cbe\u0c9c', 'Social Science'),
         (r'\baccountancy\b', 'Accountancy'),
         (r'\bbusiness\s+studies\b', 'Business Studies'),
         (r'\beconomics\b', 'Economics'),
@@ -563,6 +599,7 @@ async def detect_metadata_endpoint(
 
 @app.post("/api/extract_tsv", dependencies=[Depends(require_access)])
 async def extract_tsv_endpoint(
+    request: Request,
     file: UploadFile = File(...),
     class_value: str = Form("10"),
     subject: str = Form("Science"),
@@ -601,6 +638,7 @@ async def extract_tsv_endpoint(
     with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
         tmp.write(data)
         tmp_path = tmp.name
+    diagram_files = []
     try:
         # extract_pdf_text falls back pypdf → pdfminer → OCR, but pdfminer
         # raises on a corrupt or non-PDF payload rather than returning empty.
@@ -609,12 +647,15 @@ async def extract_tsv_endpoint(
             pdf_text = extract_pdf_text(tmp_path, language=language)
         except Exception as exc:
             name = type(exc).__name__
-            if name in _OCR_DEPENDENCY_ERRORS:
-                # The PDF is fine — it is a scan, and the OCR toolchain that
-                # scans require is not installed. Saying "corrupt PDF" here
-                # sends people off investigating a perfectly good file.
-                log_event("extract.ocr_missing", run_id=run_id, error=name)
-                raise HTTPException(status_code=503, detail=_OCR_MISSING_DETAIL)
+            if _is_ocr_failure(exc):
+                # The PDF is fine — it is a scan, and OCR failed or is missing.
+                log_event("extract.ocr_missing", run_id=run_id, error=str(exc)[:200])
+                detail = (
+                    _OCR_RUNTIME_DETAIL
+                    if "tesseract" in f"{name} {exc}".lower()
+                    else _OCR_MISSING_DETAIL
+                )
+                raise HTTPException(status_code=503, detail=detail)
             log_event("extract.unreadable", run_id=run_id, error=str(exc)[:200])
             raise HTTPException(
                 status_code=400,
@@ -648,7 +689,9 @@ async def extract_tsv_endpoint(
             # in parallel. A single request tops out around 10-15 questions.
             sections = split_pdf_into_sections(
                 tmp_path, pdf_text,
-                desired_sections=max(len(resolved_keys), 5), max_pages=4,
+                desired_sections=max(len(resolved_keys) * 2, 8),
+                max_pages=2,
+                max_chars=10_000,
             )
             if not sections:
                 sections = [("Full chapter", pdf_text)]
@@ -663,6 +706,18 @@ async def extract_tsv_endpoint(
                 azure_config=AZURE_OPENAI_CONFIG,
             )
             tsv = outcome.tsv
+            try:
+                diagram_files = extract_pdf_images(
+                    tmp_path, str(diagram_dir(run_id)),
+                )
+                log_event(
+                    "extract.diagrams",
+                    run_id=run_id,
+                    count=len(diagram_files),
+                )
+            except Exception as exc:
+                log_event("extract.diagrams_failed", run_id=run_id, error=str(exc)[:200])
+                diagram_files = []
         except InputTooLargeError as exc:
             log_event("extract.too_large", run_id=run_id, chars=len(pdf_text))
             raise HTTPException(status_code=413, detail=str(exc))
@@ -681,6 +736,12 @@ async def extract_tsv_endpoint(
     body = parsed[1:] if has_header else parsed
     width = len(cols)
     rows = [dict(zip(cols, (r + [""] * width)[:width])) for r in body]
+    public_base = str(request.base_url).rstrip("/")
+    rows = attach_diagram_links(rows, diagram_files, public_base, run_id)
+    if DIAGRAM_COLUMN not in cols and (
+        diagram_files or any(row.get(DIAGRAM_COLUMN) for row in rows)
+    ):
+        cols = list(cols) + [DIAGRAM_COLUMN]
 
     if len(rows) == 0:
         log_event(
@@ -721,7 +782,25 @@ async def extract_tsv_endpoint(
             "completion": outcome.completion_tokens,
             "total": outcome.total_tokens,
         },
+        "diagrams": [
+            {"filename": img["filename"], "url": f"{public_base}/api/diagrams/{run_id}/{img['filename']}"}
+            for img in diagram_files if img.get("filename")
+        ],
     }
+
+
+@app.get("/api/diagrams/{run_id}/{filename}")
+def get_diagram(run_id: str, filename: str):
+    """Return a generated PNG/JPEG for a printed figure from this extract run."""
+    if not is_safe_diagram_name(run_id) or not is_safe_diagram_name(filename):
+        raise HTTPException(status_code=404, detail="Diagram not found.")
+    path = diagram_dir(run_id, create=False) / filename
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Diagram not found.")
+    media = "image/png" if path.suffix.lower() == ".png" else "application/octet-stream"
+    if path.suffix.lower() in {".jpg", ".jpeg"}:
+        media = "image/jpeg"
+    return FileResponse(path, media_type=media, filename=filename)
 
 
 class TsvPayload(BaseModel):
@@ -785,10 +864,13 @@ def _content_disposition(filename: str) -> str:
 def export_tsv_endpoint(payload: TsvPayload):
     xlsx = tsv_to_workbook(payload.tsv)
     filename = build_export_filename(payload.subject, payload.chapter, payload.class_value)
-    return StreamingResponse(
-        iter([xlsx]),
+    return Response(
+        content=xlsx,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": _content_disposition(filename)},
+        headers={
+            "Content-Disposition": _content_disposition(filename),
+            "Cache-Control": "no-store",
+        },
     )
 
 
@@ -820,8 +902,11 @@ def export_tsv_batch_endpoint(payload: BatchExportPayload):
     xlsx = tsv_sheets_to_workbook(sheets)
     subjects_label = "+".join(s.subject for s in payload.sheets if s.subject.strip()) or "combined"
     filename = build_export_filename(subjects_label, "", payload.class_value)
-    return StreamingResponse(
-        iter([xlsx]),
+    return Response(
+        content=xlsx,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": _content_disposition(filename)},
+        headers={
+            "Content-Disposition": _content_disposition(filename),
+            "Cache-Control": "no-store",
+        },
     )

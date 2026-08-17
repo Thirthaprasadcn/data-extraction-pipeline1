@@ -28,11 +28,37 @@ from pipeline.ingester import (
 )
 
 
+def sanitize_extracted_text(text: str) -> str:
+    """Return PDF text that is safe to encode as UTF-8.
+
+    Math textbooks often extract supplementary-plane symbols (bold/italic
+    letters) as UTF-16 surrogate pairs such as U+D835. A lone surrogate
+    cannot be encoded as UTF-8 and crashes every API client. Pair them back
+    into real characters when both halves are present; replace the rest.
+    """
+    if not text:
+        return ""
+    try:
+        repaired = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    except Exception:
+        repaired = text
+    return "".join(
+        "\ufffd" if 0xD800 <= ord(char) <= 0xDFFF or char == "\x00" else char
+        for char in repaired
+    )
+
+
 def _fast_text_pypdf(pdf_path: str) -> str:
     """Extract text with pypdf — much faster than pdfminer for text-layer PDFs.
 
     Returns an empty string on any failure so the caller falls back to pdfminer.
     """
+    text, _pages = _pypdf_text_and_pages(pdf_path)
+    return text
+
+
+def _pypdf_text_and_pages(pdf_path: str) -> tuple:
+    """Return ``(text, page_count)`` from pypdf, or ``("", 0)`` on failure."""
     try:
         import pypdf  # already a dependency
 
@@ -40,12 +66,18 @@ def _fast_text_pypdf(pdf_path: str) -> str:
         parts = []
         for page in reader.pages:
             try:
-                parts.append(page.extract_text() or "")
+                try:
+                    extracted = page.extract_text(extraction_mode="layout") or ""
+                except TypeError:
+                    extracted = ""
+                if not extracted.strip():
+                    extracted = page.extract_text() or ""
+                parts.append(extracted)
             except Exception:
                 continue
-        return "\n".join(parts)
+        return sanitize_extracted_text("\n".join(parts)), len(reader.pages)
     except Exception:
-        return ""
+        return "", 0
 
 
 # UI/API language code -> tesseract traineddata code. The UI's "Content
@@ -58,50 +90,190 @@ LANGUAGE_TO_TESSERACT = {
     "gu": "guj", "pa": "pan", "or": "ori", "as": "asm",
 }
 
-# Every script the pack list above can name, "+"-joined for tesseract's
-# multi-language mode. Used when the language is "auto"/unknown/unrecognized,
-# so a scan still OCRs correctly instead of silently assuming English.
-_OCR_ALL_LANGS = "+".join(sorted(set(LANGUAGE_TO_TESSERACT.values())))
+
+# UI language code → Unicode ranges used to check that a text layer actually
+# contains the requested script (so a scan with English headers is not treated
+# as a finished extraction).
+_LANG_SCRIPT_RANGES = {
+    "kn": ((0x0C80, 0x0CFF),),
+    "hi": ((0x0900, 0x097F),),
+    "ta": ((0x0B80, 0x0BFF),),
+    "te": ((0x0C00, 0x0C7F),),
+    "ml": ((0x0D00, 0x0D7F),),
+    "ur": ((0x0600, 0x06FF),),
+    "bn": ((0x0980, 0x09FF),),
+    "gu": ((0x0A80, 0x0AFF),),
+    "pa": ((0x0A00, 0x0A7F),),
+    "or": ((0x0B00, 0x0B7F),),
+    "sa": ((0x0900, 0x097F),),
+    "mr": ((0x0900, 0x097F),),
+    "as": ((0x0980, 0x09FF),),
+}
 
 
-def _tesseract_lang(language: Optional[str]) -> str:
-    """Map the UI language to installed Tesseract data.
+def _script_code_from_text(text: str) -> str:
+    """Return the UI language code for the dominant printed script, or ''."""
+    latin = 0
+    counts = {code: 0 for code in _LANG_SCRIPT_RANGES}
+    for char in text or "":
+        if ("A" <= char <= "Z") or ("a" <= char <= "z"):
+            latin += 1
+            continue
+        point = ord(char)
+        for code, ranges in _LANG_SCRIPT_RANGES.items():
+            if any(start <= point <= end for start, end in ranges):
+                counts[code] += 1
+                break
+    code, amount = max(counts.items(), key=lambda item: item[1])
+    if amount >= 12:
+        return code
+    if latin >= 20:
+        return "en"
+    return ""
 
-    For ``auto``, use OCR_LANG when configured, otherwise every mapped pack
-    so a scan is not forced into a single script.
-    """
+
+def _tesseract_lang(language: Optional[str], hint_text: str = "") -> str:
+    """Map the UI medium to one Tesseract pack. Never mix two scripts."""
     code = (language or "").strip().lower()
     if code in LANGUAGE_TO_TESSERACT:
         return LANGUAGE_TO_TESSERACT[code]
-    return os.environ.get("OCR_LANG", "").strip() or _OCR_ALL_LANGS
+    detected = _script_code_from_text(hint_text)
+    if detected in LANGUAGE_TO_TESSERACT:
+        return LANGUAGE_TO_TESSERACT[detected]
+    return "eng"
+
+
+def _thin_scan_text_layer(
+    pdf_path: str, text: str, file_size: Optional[int] = None,
+) -> bool:
+    """True when a large PDF yielded too little text to be the real chapter.
+
+    Image-heavy scans often embed a few thousand characters of titles while
+    the questions live in page images. Treating that layer as finished skips
+    OCR and the model only sees a fragment.
+    """
+    if file_size is None:
+        try:
+            file_size = os.path.getsize(pdf_path)
+        except OSError:
+            return False
+    chars = len((text or "").strip())
+    if file_size >= 500_000 and chars < 15_000:
+        return True
+    if file_size >= 150_000 and chars < 3_000:
+        return True
+    return False
+
+
+def _prefer_fallback_text(page_texts: List[str], fallback_text: str) -> bool:
+    """True when the already-extracted stream is much richer than pypdf pages."""
+    pypdf_chars = sum(len(page) for page in page_texts)
+    fallback = (fallback_text or "").strip()
+    if not fallback:
+        return False
+    if pypdf_chars < 200:
+        return True
+    return len(fallback) >= max(pypdf_chars * 2, pypdf_chars + 800)
+
+
+def _script_layer_is_garbled(text: str) -> bool:
+    """True when a non-Latin text layer has letters but not real words.
+
+    Broken font encodings dump the right script with either no spaces or a
+    space after every glyph. A length check treats that as usable, then the
+    model copies nonsense into question_text_en.
+    """
+    letters = [char for char in text if char.isalpha()]
+    non_latin = [char for char in letters if ord(char) > 127]
+    if len(non_latin) < 40:
+        return False
+    spaces = sum(1 for char in text if char.isspace())
+    if spaces < max(3, len(non_latin) // 20):
+        return True
+    tokens = [token for token in text.split() if any(char.isalpha() for char in token)]
+    if len(tokens) >= 20:
+        short = sum(1 for token in tokens if len(token) <= 2)
+        if short / len(tokens) > 0.7:
+            return True
+    return False
+
+
+def _usable_extracted_text(
+    text: str, language: str = "auto", page_count: int = 1,
+) -> bool:
+    """True when *text* is enough to skip OCR.
+
+    Scanned medium-language books often have only English headers/footers in
+    the text layer. Accepting that (~200 characters) skips OCR and yields no
+    real questions. Require a dense letter layer, and when a specific script
+    was requested, require that script to be present.
+    """
+    if not text or len(text.strip()) < 80:
+        return False
+    if text.count("(cid:") >= 3:
+        return False
+    if text.count("\ufffd") >= 10:
+        return False
+    letters = sum(1 for char in text if char.isalpha())
+    if letters < 80:
+        return False
+    pages = max(int(page_count or 1), 1)
+    if len(text.strip()) / pages < 300:
+        return False
+    if _script_layer_is_garbled(text):
+        return False
+    code = (language or "auto").strip().lower()
+    ranges = _LANG_SCRIPT_RANGES.get(code)
+    if ranges:
+        script_chars = sum(
+            1 for char in text
+            if any(start <= ord(char) <= end for start, end in ranges)
+        )
+        if script_chars < 12:
+            return False
+    return True
 
 
 def extract_pdf_text(pdf_path: str, ocr_fn=None, language: str = "auto") -> str:
     """Return the PDF's text, fastest path first.
 
     Order: pypdf (fast) → pdfminer (slower, more layout-aware) → OCR (scanned).
-    The pypdf result is accepted only when it yields a reasonable amount of text,
-    so sparse/garbled pypdf output still falls through to pdfminer.
+    Sparse header-only text layers are not accepted, so image-only pages still
+    reach OCR.
 
-    *language* only matters for the OCR fallback (scanned PDFs) — it selects
-    which tesseract script pack(s) to read the page images with. text-layer
-    PDFs are Unicode already and read correctly in any script regardless.
+    *language* selects tesseract pack(s) and, when not ``auto``, requires that
+    script to appear in the text layer before OCR is skipped.
     """
-    fast = _fast_text_pypdf(pdf_path)
-    if fast and len(fast.strip()) >= 200:
-        return fast
+    fast, page_count = _pypdf_text_and_pages(pdf_path)
+    if (
+        _usable_extracted_text(fast, language, page_count)
+        and not _thin_scan_text_layer(pdf_path, fast)
+    ):
+        return sanitize_extracted_text(fast)
 
-    text = _extract_text_layer(pdf_path)
-    if text and text.strip():
+    text = sanitize_extracted_text(_extract_text_layer(pdf_path))
+    if (
+        _usable_extracted_text(text, language, page_count or 1)
+        and not _thin_scan_text_layer(pdf_path, text)
+    ):
         return text
 
-    # pypdf produced *some* text but under the threshold — better than nothing.
-    if fast and fast.strip():
-        return fast
-
     if ocr_fn is not None:
-        return ocr_fn(pdf_path)
-    return _default_ocr_fn(pdf_path, lang=_tesseract_lang(language))
+        try:
+            ocr_text = ocr_fn(pdf_path) or ""
+        except Exception:
+            ocr_text = ""
+    else:
+        try:
+            ocr_text = _default_ocr_fn(
+                pdf_path, lang=_tesseract_lang(language, text or fast),
+            ) or ""
+        except Exception:
+            ocr_text = ""
+    ocr_text = sanitize_extracted_text(ocr_text)
+    if ocr_text.strip():
+        return ocr_text
+    return sanitize_extracted_text(text or fast or "")
 
 
 import re as _re
@@ -125,6 +297,7 @@ _ANSWER_SECTION_RE = _re.compile(
 # Patterns that indicate question boundaries (for detecting Q&A structure)
 _QUESTION_MARKER_RE = _re.compile(
     r"(?:^|\n)\s*(?:Q\.?\s*\d+|q\.?\s*\d+|\d+\s*[.)]\s|"
+    r"[೦-೯]+\s*[.)]\s|"
     r"(?:I|II|III|IV|V|VI|VII|VIII|IX|X)\s*[.)]\s)",
     _re.MULTILINE,
 )
@@ -140,10 +313,11 @@ _EXERCISE_HEADING_RE = _re.compile(
     r"think\s+and\s+(?:answer|discuss)|"
     r"answer\s+the\s+following|fill\s+in\s+the\s+blanks|"
     r"choose\s+the\s+correct|match\s+the\s+following|"
-    r"अभ्यास|प्रश्नावली|प्रश्न|ಅಭ್ಯಾಸ|ಪ್ರಶ್ನೆಗಳು|"
+    r"अभ्यास|प्रश्नावली|प्रश्न|ಅಭ್ಯಾಸ|ಕಾರ್ಯಾಭ್ಯಾಸ|ಸ್ವಾಧ್ಯಾಯ|ಪ್ರಶ್ನೆಗಳು|"
+    r"ಈ\s+ಕೆಳಗಿನ|ಖಾಲಿ\s+ಜಾಗ|ಸರಿಯಾದ\s+ಉತ್ತರ|"
     r"வினாக்கள்|ప్రశ్నలు|પ્રશ્નો|প্রশ্ন|"
     r"ਪ੍ਰਸ਼ਨ|ପ୍ରଶ୍ନ|ചോദ്യങ്ങൾ|سوالات"
-    r")\b.*$",
+    r").*$",
     _re.IGNORECASE | _re.MULTILINE,
 )
 
@@ -249,8 +423,8 @@ def _sections_with_answers(
         cap = max(2000, int(max_chars * 0.45))
         if len(answer_block) > cap:
             answer_block = answer_block[:cap]
-        q_budget = max(4_000, math.ceil(len(questions_text) / max(1, desired_sections)))
-        q_max = max(2_000, min(max_chars - len(answer_block) - 200, q_budget))
+        q_budget = max(2_500, math.ceil(len(questions_text) / max(1, desired_sections)))
+        q_max = max(1_500, min(8_000, max_chars - len(answer_block) - 200, q_budget))
         suffix = (
             f"\n\n{'=' * 50}\n"
             f"ANSWERS SECTION — use ONLY to fill answer columns.\n"
@@ -265,8 +439,8 @@ def _sections_with_answers(
             for i, w in enumerate(windows)
         ]
 
-    balanced = max(4_000, math.ceil(len(questions_text) / max(1, desired_sections)))
-    windows = _window_chunks(questions_text, min(max_chars, balanced))
+    balanced = max(2_500, math.ceil(len(questions_text) / max(1, desired_sections)))
+    windows = _window_chunks(questions_text, min(8_000, max_chars, balanced))
     if len(windows) > 1 and len(windows[-1]) < max(200, len(questions_text) // 100):
         windows[-2] = windows[-2] + " " + windows[-1]
         windows = windows[:-1]
@@ -299,11 +473,18 @@ def split_pdf_into_sections(
         import pypdf
 
         reader = pypdf.PdfReader(pdf_path)
-        pages = [(page.extract_text() or "").strip() for page in reader.pages]
+        pages = [
+            sanitize_extracted_text((page.extract_text() or "")).strip()
+            for page in reader.pages
+        ]
     except Exception:
         pages = []
 
     useful_chars = sum(len(page) for page in pages)
+    fallback = sanitize_extracted_text(fallback_text or "").strip()
+    if _prefer_fallback_text(pages, fallback):
+        pages = []
+        useful_chars = 0
     if pages and useful_chars >= 200:
         full_text = "\n\n".join(page for page in pages if page)
         page_count = len(pages)
@@ -338,7 +519,7 @@ def split_pdf_into_sections(
         if sections:
             return sections
 
-    text = (fallback_text or "").strip()
+    text = fallback or sanitize_extracted_text(fallback_text or "").strip()
     if not text:
         return []
 
@@ -351,8 +532,8 @@ def split_pdf_into_sections(
 
     # Balance OCR/plain text across the available keys instead of leaving one
     # giant section on key 1. Keep the normal token-safe ceiling as an upper bound.
-    balanced_chars = max(4_000, math.ceil(len(text) / max(1, desired_sections)))
-    window_size = min(max_chars, balanced_chars)
+    balanced_chars = max(2_500, math.ceil(len(text) / max(1, desired_sections)))
+    window_size = min(8_000, max_chars, balanced_chars)
     windows = _window_chunks(text, window_size)
     # Merge a tiny trailing fragment (< 1% of total) into the previous section
     # to avoid sending a useless 20-character chunk as its own LLM request.
@@ -387,7 +568,9 @@ def _window_chunks(text: str, max_chars: int) -> List[str]:
     while start < n:
         end = min(start + max_chars, n)
         if end < n:
-            brk = text.rfind(" ", start + int(max_chars * 0.6), end)
+            brk = text.rfind("\n", start + int(max_chars * 0.5), end)
+            if brk == -1:
+                brk = text.rfind(" ", start + int(max_chars * 0.6), end)
             if brk != -1:
                 end = brk
         out.append(text[start:end].strip())

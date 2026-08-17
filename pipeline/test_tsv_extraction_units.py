@@ -28,6 +28,7 @@ from pipeline.tsv_extractor import (
     _invalid_schema_rows,
     _is_answer_key_stub,
     _merge_tsv,
+    _repair_model_tsv,
     filter_answer_key_stub_rows,
     normalize_mark_columns,
     _resolve_chapter_name,
@@ -163,11 +164,76 @@ def test_duplicate_questions_are_removed_and_output_is_capped():
 
 def test_ragged_rows_are_never_merged_into_shifted_columns():
     valid = _row("Valid")
-    ragged = "\t".join(valid.split("\t")[:-1])
-    assert _invalid_schema_rows(f"{HEADER}\n{ragged}") == 1
-    merged = parse_tsv(_merge_tsv([f"{HEADER}\n{ragged}\n{valid}"]))
+    cells = valid.split("\t")
+    # Drop the leading columns so marks/type land in the wrong slots.
+    shifted = "\t".join(cells[3:])
+    assert _invalid_schema_rows(f"{HEADER}\n{shifted}") == 1
+    merged = parse_tsv(_merge_tsv([f"{HEADER}\n{shifted}\n{valid}"]))
     assert len(merged) == 2
     assert len(merged[1]) == len(TSV_COLUMNS)
+    assert merged[1][TSV_COLUMNS.index("question_text_en")] == "Valid"
+
+
+def test_missing_trailing_enrichment_columns_are_padded():
+    """A 14-column row that stops at easy_explanation should still be kept."""
+    cells = [""] * len(TSV_COLUMNS)
+    cells[TSV_COLUMNS.index("question_text_en")] = "What is 2+2?"
+    cells[TSV_COLUMNS.index("marks")] = "1"
+    cells[TSV_COLUMNS.index("question_type")] = "MCQ"
+    cells[TSV_COLUMNS.index("easy_explanation")] = "Add the numbers."
+    truncated = "\t".join(cells[:14])
+    repaired_text = _repair_model_tsv(f"{HEADER}\n{truncated}")
+    repaired = parse_tsv(repaired_text)
+    assert len(repaired) == 2
+    assert len(repaired[1]) == len(TSV_COLUMNS)
+    assert repaired[1][TSV_COLUMNS.index("question_text_en")] == "What is 2+2?"
+    assert _invalid_schema_rows(repaired_text) == 0
+    merged = parse_tsv(_merge_tsv([f"{HEADER}\n{truncated}"]))
+    assert len(merged) == 2
+    assert len(merged[1]) == len(TSV_COLUMNS)
+
+
+def test_unquoted_wrapped_explanation_is_joined_into_one_row():
+    cells = [""] * len(TSV_COLUMNS)
+    cells[TSV_COLUMNS.index("question_text_en")] = "What is 2+2?"
+    cells[TSV_COLUMNS.index("marks")] = "1"
+    cells[TSV_COLUMNS.index("easy_explanation")] = "Step A starts here"
+    wrapped = HEADER + "\n" + "\t".join(cells) + "\nand the explanation continues without quotes."
+    repaired = parse_tsv(_repair_model_tsv(wrapped))
+    assert len(repaired) == 2
+    joined = "\t".join(repaired[1])
+    assert "Step A starts here" in joined
+    assert "continues without quotes" in joined
+    assert _invalid_schema_rows(_repair_model_tsv(wrapped)) == 0
+
+
+def test_unquoted_mid_row_wrap_is_rejoined_before_remaining_columns():
+    """A newline inside easy_explanation must not become hundreds of 1-column rows."""
+    expl_idx = TSV_COLUMNS.index("easy_explanation")
+    prefix = [""] * expl_idx
+    prefix[TSV_COLUMNS.index("question_text_en")] = "Prove the theorem."
+    prefix[TSV_COLUMNS.index("marks")] = "2"
+    prefix[TSV_COLUMNS.index("question_type")] = "SA"
+    prefix.append("Step A starts here")
+    suffix = [""] * (len(TSV_COLUMNS) - expl_idx - 1)
+    suffix[-1] = "final answer"
+    wrapped = (
+        HEADER + "\n"
+        + "\t".join(prefix)
+        + "\nand the explanation continues without quotes.\n"
+        + "still the same explanation cell.\n"
+        + "\t".join(suffix)
+    )
+    repaired_text = _repair_model_tsv(wrapped)
+    repaired = parse_tsv(repaired_text)
+    assert len(repaired) == 2
+    assert len(repaired[1]) == len(TSV_COLUMNS)
+    explanation = repaired[1][expl_idx]
+    assert "Step A starts here" in explanation
+    assert "continues without quotes" in explanation
+    assert "still the same explanation cell" in explanation
+    assert repaired[1][-1] == "final answer"
+    assert _invalid_schema_rows(repaired_text) == 0
 
 
 def test_mark_type_and_option_columns_are_normalized():
@@ -500,6 +566,10 @@ def test_answer_key_lines_are_not_treated_as_questions():
     assert not _is_answer_key_stub("State whether integers are closed under addition.")
     assert not _is_answer_key_stub("1. What is an integer?")
     assert not _is_answer_key_stub("Define osmosis.")
+    assert not _is_answer_key_stub("1. ಧನಾತ್ಮಕ ಸಂಖ್ಯೆ ಎಂದರೇನು?")
+    assert not _is_answer_key_stub("2. ವ್ಯಾಖ್ಯಾನಿಸಿ")
+    assert _is_answer_key_stub("19. ಸತ್ಯ")
+    assert _is_answer_key_stub("21. ಸುಳ್ಳು")
 
 
 def test_answer_key_stub_rows_are_dropped_from_tsv():

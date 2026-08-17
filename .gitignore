@@ -18,6 +18,9 @@ build/
 .hypothesis/
 .ocr-data/
 
+# Extracted answer diagrams (generated per run)
+data/diagrams/
+
 # Node / Next.js (frontend/.gitignore also covers these)
 node_modules/
 .next/

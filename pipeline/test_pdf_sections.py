@@ -1,7 +1,13 @@
+from pipeline.ingester import _filter_ocr_lang
 from pipeline.pdf_extract import (
     _find_answer_section_start,
     _looks_like_textbook,
+    _prefer_fallback_text,
     _prepare_question_and_answer_text,
+    _tesseract_lang,
+    _thin_scan_text_layer,
+    _usable_extracted_text,
+    sanitize_extracted_text,
     split_pdf_into_sections,
 )
 
@@ -9,9 +15,11 @@ from pipeline.pdf_extract import (
 def test_scanned_pdf_fallback_is_balanced_across_five_keys():
     text = "word " * 20_000
     sections = split_pdf_into_sections("missing.pdf", text, desired_sections=5)
-    assert len(sections) == 5
+    assert len(sections) >= 5
     assert all(label.startswith("Section ") for label, _ in sections)
-    assert sum(len(section) for _, section in sections) >= len(text.strip()) - 10
+    assert all(len(section) <= 9_000 for _, section in sections)
+    lost_at_splits = max(0, len(sections) - 1)
+    assert sum(len(section) for _, section in sections) >= len(text.strip()) - lost_at_splits - 10
 
 
 def test_medium_chapter_is_split_across_several_sections():
@@ -87,3 +95,116 @@ def test_devanagari_exercise_heading_is_detected_in_a_textbook():
     questions, answer_block = _prepare_question_and_answer_text(text)
     assert "प्रकाश संश्लेषण क्या है?" in questions
     assert answer_block and "क्लोरोफिल" in answer_block
+
+
+def test_header_only_text_layer_is_not_usable():
+    headers = "KARNATAKA TEXTBOOK SOCIETY  CLASS 7  SCIENCE  PAGE 12\n" * 4
+    assert _usable_extracted_text(headers, language="auto", page_count=8) is False
+    dense = ("Photosynthesis is how plants make food. Chlorophyll is a pigment. " * 20)
+    assert _usable_extracted_text(dense, language="auto", page_count=1) is True
+
+
+def test_requested_script_must_be_present_to_skip_ocr():
+    english_only = ("Photosynthesis is how plants make food. Chlorophyll is a pigment. " * 20)
+    assert _usable_extracted_text(english_only, language="kn", page_count=1) is False
+    mixed = english_only + ("ಧನಾತ್ಮಕ ಸಂಖ್ಯೆಗಳು ಮತ್ತು ಋಣಾತ್ಮಕ ಸಂಖ್ಯೆಗಳು " * 4)
+    assert _usable_extracted_text(mixed, language="kn", page_count=1) is True
+
+
+def test_unspaced_script_dump_is_not_usable():
+    dump = "ಕೋಟೇಶವರ್ಕಲ್ತಾಂಗಳ್ಸಿಗಳಿತಾವಕರ್ತಅರಸಬೆವರಕಾತಶಿಶ್ವಕೃಗವಯಕತಪದಸದಾಂ" * 8
+    assert _usable_extracted_text(dump, language="kn", page_count=1) is False
+
+
+def test_spaced_script_prose_is_still_usable():
+    prose = ("ಧನಾತ್ಮಕ ಸಂಖ್ಯೆಗಳು ಮತ್ತು ಋಣಾತ್ಮಕ ಸಂಖ್ಯೆಗಳು ಗಣಿತದಲ್ಲಿ ಬಳಸಲಾಗುತ್ತದೆ. " * 10)
+    assert _usable_extracted_text(prose, language="kn", page_count=1) is True
+
+
+def test_large_pdf_with_thin_text_layer_needs_ocr():
+    thin = "ಅಧ್ಯಾಯ ೭ ಭಿನ್ನರಾಶಿಗಳು " * 40
+    assert _thin_scan_text_layer("unused.pdf", thin, file_size=1_200_000) is True
+    dense = ("Photosynthesis is how plants make food. Chlorophyll is a pigment. " * 400)
+    assert _thin_scan_text_layer("unused.pdf", dense, file_size=1_200_000) is False
+    assert _thin_scan_text_layer("unused.pdf", thin, file_size=80_000) is False
+
+
+def test_ocr_fallback_is_preferred_when_much_longer_than_text_layer():
+    thin_pages = ["header footer " * 20]
+    ocr = "full question body " * 400
+    assert _prefer_fallback_text(thin_pages, ocr) is True
+    assert _prefer_fallback_text([ocr], ocr) is False
+
+
+def test_auto_ocr_uses_one_pack_per_medium():
+    assert _tesseract_lang("kn") == "kan"
+    assert _tesseract_lang("en") == "eng"
+    assert _tesseract_lang("auto") == "eng"
+    assert _tesseract_lang("auto", "ಇದು ಕನ್ನಡ ಪಠ್ಯ " * 8) == "kan"
+    assert _tesseract_lang("auto", "This is an English textbook. " * 4) == "eng"
+
+
+def test_missing_ocr_packs_are_dropped(tmp_path, monkeypatch):
+    (tmp_path / "eng.traineddata").write_bytes(b"")
+    (tmp_path / "kan.traineddata").write_bytes(b"")
+    monkeypatch.setenv("TESSDATA_PREFIX", str(tmp_path))
+    assert _filter_ocr_lang("eng+kan+hin") == "eng+kan"
+
+
+def test_quoted_tessdata_prefix_is_stripped(tmp_path, monkeypatch):
+    (tmp_path / "eng.traineddata").write_bytes(b"")
+    monkeypatch.setenv("TESSDATA_PREFIX", f'"{tmp_path}"')
+    from pipeline.ingester import _tessdata_dir
+    resolved = _tessdata_dir()
+    assert '"' not in resolved
+    assert _filter_ocr_lang("eng+missing") == "eng"
+
+
+def test_unavailable_ocr_pack_does_not_keep_kan(tmp_path, monkeypatch):
+    (tmp_path / "eng.traineddata").write_bytes(b"")
+    monkeypatch.setenv("TESSDATA_PREFIX", str(tmp_path))
+    assert _filter_ocr_lang("eng+kan") == "eng"
+
+
+def test_ocr_exception_falls_back_to_existing_text(monkeypatch):
+    from pipeline import pdf_extract as pe
+
+    class TesseractError(Exception):
+        pass
+
+    monkeypatch.setattr(pe, "_pypdf_text_and_pages", lambda _p: ("Header only", 1))
+    monkeypatch.setattr(pe, "_extract_text_layer", lambda _p: "Header only from miner")
+    monkeypatch.setattr(pe, "_usable_extracted_text", lambda *_a, **_k: False)
+    monkeypatch.setattr(pe, "_thin_scan_text_layer", lambda *_a, **_k: True)
+
+    def boom(*_a, **_k):
+        raise TesseractError("Error opening data file kan.traineddata")
+
+    monkeypatch.setattr(pe, "_default_ocr_fn", boom)
+    assert pe.extract_pdf_text("chapter.pdf") == "Header only from miner"
+
+
+def test_math_surrogates_are_repaired_to_utf8():
+    paired = "x = " + "\ud835\udc00" + " + 1"
+    repaired = sanitize_extracted_text(paired)
+    repaired.encode("utf-8")
+    assert "\ud835" not in repaired
+    lone = "value " + "\ud835" + " leftover"
+    cleaned = sanitize_extracted_text(lone)
+    cleaned.encode("utf-8")
+    assert "\ud835" not in cleaned
+
+
+def test_kannada_exercise_heading_is_detected_in_a_textbook():
+    theory = "ಸಸ್ಯಗಳು ಸೂರ್ಯನ ಬೆಳಕಿನಿಂದ ಆಹಾರ ತಯಾರಿಸುತ್ತವೆ. " * 120
+    exercises = (
+        "ಅಭ್ಯಾಸ\n"
+        "1. ದ್ಯುತಿಸಂಶ್ಲೇಷಣೆ ಎಂದರೇನು?\n"
+        "2. ಎಲೆಗಳಲ್ಲಿರುವ ವರ್ಣದ್ರವ್ಯ ಯಾವುದು?\n"
+    )
+    answers = "ಉತ್ತರಗಳು\n1. ಸೂರ್ಯನ ಬೆಳಕಿನಿಂದ ಆಹಾರ ತಯಾರಿಸುವುದು.\n2. ಕ್ಲೋರೋಫಿಲ್."
+    text = theory + "\n" + exercises + "\n" + answers
+    assert _looks_like_textbook(text) is True
+    questions, answer_block = _prepare_question_and_answer_text(text)
+    assert "ದ್ಯುತಿಸಂಶ್ಲೇಷಣೆ ಎಂದರೇನು?" in questions
+    assert answer_block and "ಕ್ಲೋರೋಫಿಲ್" in answer_block

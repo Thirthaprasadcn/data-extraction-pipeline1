@@ -289,6 +289,41 @@ def test_export_without_names_still_works(monkeypatch):
     assert "karnataka_questions.xlsx" in response.headers["content-disposition"]
 
 
+def test_tesseract_error_is_not_reported_as_corrupt_pdf(monkeypatch):
+    """A scan that fails OCR is still a valid PDF — do not call it corrupt."""
+    main = _load_app(monkeypatch, OPENAI_API_KEY="sk-test")
+
+    class TesseractError(Exception):
+        pass
+
+    def boom(*_args, **_kwargs):
+        raise TesseractError("Error opening data file kan.traineddata")
+
+    monkeypatch.setattr(main, "extract_pdf_text", boom)
+    response = TestClient(main.app).post("/api/extract_tsv", files=_pdf_upload(4096))
+    assert response.status_code == 503
+    assert "could not be read as a PDF" not in response.json()["detail"]
+    assert "OCR" in response.json()["detail"]
+
+
+def test_wrapped_tesseract_error_is_not_reported_as_corrupt_pdf(monkeypatch):
+    main = _load_app(monkeypatch, OPENAI_API_KEY="sk-test")
+
+    class TesseractError(Exception):
+        pass
+
+    def boom(*_args, **_kwargs):
+        try:
+            raise TesseractError("Error opening data file kan.traineddata")
+        except TesseractError as exc:
+            raise RuntimeError("OCR failed") from exc
+
+    monkeypatch.setattr(main, "extract_pdf_text", boom)
+    response = TestClient(main.app).post("/api/extract_tsv", files=_pdf_upload(4096))
+    assert response.status_code == 503
+    assert "could not be read as a PDF" not in response.json()["detail"]
+
+
 def test_corrupt_pdf_returns_400_not_500(monkeypatch):
     """A non-PDF payload must fail cleanly, not as an unhandled server error.
 
@@ -300,3 +335,55 @@ def test_corrupt_pdf_returns_400_not_500(monkeypatch):
     response = client.post("/api/extract_tsv", files=_pdf_upload(4096))
     assert response.status_code == 400
     assert "could not be read as a PDF" in response.json()["detail"]
+
+
+def test_diagram_endpoint_serves_generated_png(monkeypatch):
+    main = _load_app(monkeypatch)
+    dest = main.diagram_dir("abc123def456")
+    png = dest / "page_01.png"
+    png.write_bytes(
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
+        b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    client = TestClient(main.app)
+    response = client.get("/api/diagrams/abc123def456/page_01.png")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("image/png")
+    assert client.get("/api/diagrams/abc123def456/../secret.png").status_code == 404
+    assert client.get("/api/diagrams/missing/page_01.png").status_code == 404
+
+
+def test_extract_attaches_a_diagram_url_and_image_link(monkeypatch):
+    main = _load_app(monkeypatch, OPENAI_API_KEY="sk-test")
+    from pipeline.tsv_extractor import TSV_COLUMNS, TsvExtraction
+
+    values = {c: "" for c in TSV_COLUMNS}
+    values["question_text_en"] = "Draw the triangle ABC"
+    values["correct_answer"] = "[DIAGRAM] sides labelled"
+    tsv = "\t".join(TSV_COLUMNS) + "\n" + "\t".join(values[c] for c in TSV_COLUMNS)
+
+    monkeypatch.setattr(main, "extract_pdf_text", lambda *_a, **_k: "Draw the triangle ABC")
+    monkeypatch.setattr(
+        main, "split_pdf_into_sections",
+        lambda *_a, **_k: [("Chapter", "Draw the triangle ABC")],
+    )
+    monkeypatch.setattr(
+        main, "extract_tsv_sectionwise",
+        lambda *_a, **_k: TsvExtraction(tsv=tsv, requests_made=1, chapters=1),
+    )
+    monkeypatch.setattr(
+        main, "extract_pdf_images",
+        lambda *_a, **_k: [{"filename": "p01_01.png"}],
+    )
+
+    response = TestClient(main.app).post("/api/extract_tsv", files=_pdf_upload(4096))
+    assert response.status_code == 200
+    body = response.json()
+    assert "diagram_url" in body["columns"]
+    row = body["rows"][0]
+    assert row["diagram_url"].endswith("/api/diagrams/") or "/api/diagrams/" in row["diagram_url"]
+    assert row["diagram_url"].endswith("p01_01.png")
+    assert "p01_01.png" in row["correct_answer"]
+    assert body["diagrams"][0]["filename"] == "p01_01.png"
+    assert body["diagrams"][0]["url"].endswith("p01_01.png")

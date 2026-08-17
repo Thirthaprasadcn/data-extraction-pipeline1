@@ -23,9 +23,12 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, List, Optional
 
 from pdfminer.high_level import extract_text_to_fp
@@ -160,6 +163,169 @@ def _extract_text_layer(pdf_path: str) -> str:
     return buf.getvalue()
 
 
+_TESSERACT_LOCK = threading.Lock()
+_REPARSE_POINT = 0x400
+
+
+def _clean_env_path(name: str) -> str:
+    return os.environ.get(name, "").strip().strip('"').strip("'")
+
+
+def _repo_ocr_data() -> Path:
+    return Path(__file__).resolve().parent.parent / ".ocr-data"
+
+
+def _is_reparse_point(path: Path) -> bool:
+    try:
+        attrs = getattr(path.stat(), "st_file_attributes", 0)
+        return bool(attrs & _REPARSE_POINT)
+    except OSError:
+        return False
+
+
+def _traineddata_files(folder: Path) -> List[Path]:
+    if not folder.is_dir():
+        return []
+    return sorted(folder.glob("*.traineddata"))
+
+
+def _available_tess_langs(tessdata_dir: str = "") -> set:
+    """Return traineddata stems found next to TESSDATA_PREFIX or tessdata/."""
+    found = set()
+    folders = []
+    if tessdata_dir:
+        folders.append(tessdata_dir)
+        folders.append(os.path.join(tessdata_dir, "tessdata"))
+    for folder in folders:
+        if not os.path.isdir(folder):
+            continue
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            continue
+        for name in names:
+            if name.endswith(".traineddata"):
+                found.add(name[: -len(".traineddata")])
+    return found
+
+
+def _source_tessdata_dir() -> str:
+    """Folder that actually contains traineddata packs."""
+    candidates = []
+    env_dir = _clean_env_path("TESSDATA_PREFIX")
+    if env_dir:
+        candidates.append(Path(env_dir))
+    candidates.append(_repo_ocr_data())
+    tesseract_cmd = _clean_env_path("TESSERACT_CMD")
+    if tesseract_cmd:
+        candidates.append(Path(tesseract_cmd).resolve().parent / "tessdata")
+    for candidate in candidates:
+        if _available_tess_langs(str(candidate)):
+            return str(candidate)
+    return env_dir
+
+
+def _local_tessdata_cache() -> Path:
+    root = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+    return Path(root) / "odee-ocr-data"
+
+
+def _is_cloud_path(path: Path) -> bool:
+    lowered = str(path).replace("\\", "/").lower()
+    return "onedrive" in lowered or _is_reparse_point(path)
+
+
+def _materialize_tessdata(source: str) -> str:
+    """Copy packs off cloud placeholders so Tesseract can open them."""
+    src = Path(source)
+    files = _traineddata_files(src) + _traineddata_files(src / "tessdata")
+    real = [path for path in files if path.stat().st_size >= 100_000]
+    if not real:
+        return source
+    if not (_is_cloud_path(src) or any(_is_cloud_path(path) for path in real)):
+        return source
+    dest = _local_tessdata_cache()
+    nested = dest / "tessdata"
+    dest.mkdir(parents=True, exist_ok=True)
+    nested.mkdir(parents=True, exist_ok=True)
+    for path in real:
+        payload = path.read_bytes()
+        for target in (dest / path.name, nested / path.name):
+            if target.is_file() and target.stat().st_size == len(payload):
+                continue
+            target.write_bytes(payload)
+    return str(dest)
+
+
+def _tessdata_dir() -> str:
+    source = _source_tessdata_dir()
+    if not source:
+        return ""
+    return _materialize_tessdata(source)
+
+
+def _filter_ocr_lang(lang: str) -> str:
+    """Drop packs that are not installed so Tesseract does not abort the page."""
+    requested = [part.strip() for part in (lang or "").split("+") if part.strip()]
+    if not requested:
+        return "eng"
+    available = _available_tess_langs(_tessdata_dir())
+    if not available:
+        return "eng"
+    kept = [part for part in requested if part in available or part == "osd"]
+    return "+".join(kept) if kept else "eng"
+
+
+def _prepare_ocr_image(image):
+    """Grayscale and upscale small page rasters so conjuncts stay readable."""
+    gray = image.convert("L")
+    min_side = min(gray.size)
+    if min_side >= 1800:
+        return gray
+    scale = 1800 / min_side
+    try:
+        from PIL import Image as PILImage
+        resample = PILImage.Resampling.LANCZOS
+    except Exception:
+        resample = 1
+    return gray.resize(
+        (max(1, int(gray.width * scale)), max(1, int(gray.height * scale))),
+        resample,
+    )
+
+
+def _ocr_image(image, lang: str, config: str) -> str:
+    import pytesseract  # noqa: PLC0415
+
+    prepared = _prepare_ocr_image(image)
+    try:
+        return _tesseract_string(prepared, lang, config)
+    finally:
+        if prepared is not image:
+            try:
+                prepared.close()
+            except Exception:
+                pass
+
+
+def _is_tesseract_failure(exc: BaseException) -> bool:
+    name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    return "tesseract" in name or "traineddata" in msg or "tessdata" in msg
+
+
+def _tesseract_string(image, lang: str, config: str) -> str:
+    import pytesseract  # noqa: PLC0415
+
+    with _TESSERACT_LOCK:
+        try:
+            return pytesseract.image_to_string(image, lang=lang, config=config)
+        except Exception as exc:
+            if _is_tesseract_failure(exc):
+                return ""
+            raise
+
+
 def _default_ocr_fn(pdf_path: str, lang: Optional[str] = None) -> str:
     """Default OCR implementation using ``pytesseract`` + ``pdf2image``.
 
@@ -174,7 +340,7 @@ def _default_ocr_fn(pdf_path: str, lang: Optional[str] = None) -> str:
     ``POPPLER_PATH``
         Poppler ``bin`` directory, required by pdf2image on Windows.
     ``OCR_DPI``
-        Rasterisation DPI (default 240). Higher is more accurate and slower.
+        Rasterisation DPI (default 300). Higher is more accurate and slower.
     ``OCR_WORKERS``
         Number of pages OCRed concurrently (default 4, capped at 8).
     ``OCR_LANG``
@@ -197,22 +363,28 @@ def _default_ocr_fn(pdf_path: str, lang: Optional[str] = None) -> str:
     import pytesseract  # noqa: PLC0415 (lazy import by design)
     from pdf2image import convert_from_path  # noqa: PLC0415
 
-    tesseract_cmd = os.environ.get("TESSERACT_CMD", "").strip()
+    tesseract_cmd = _clean_env_path("TESSERACT_CMD")
     if tesseract_cmd:
         pytesseract.pytesseract.tesseract_cmd = tesseract_cmd
 
     try:
-        dpi = int(os.environ.get("OCR_DPI", "240"))
+        dpi = int(os.environ.get("OCR_DPI", "300"))
     except ValueError:
-        dpi = 240
+        dpi = 300
     try:
         workers = max(1, min(8, int(os.environ.get("OCR_WORKERS", "4"))))
     except ValueError:
         workers = 4
-    lang = (lang or "").strip() or os.environ.get("OCR_LANG", "").strip() or "eng"
+    tessdata = _tessdata_dir()
+    if tessdata:
+        os.environ["TESSDATA_PREFIX"] = tessdata
+    lang = _filter_ocr_lang(
+        (lang or "").strip() or os.environ.get("OCR_LANG", "").strip() or "eng"
+    )
+    config = "--oem 3 --psm 6 -c preserve_interword_spaces=1"
 
     convert_kwargs = {"dpi": dpi, "thread_count": workers}
-    poppler_path = os.environ.get("POPPLER_PATH", "").strip()
+    poppler_path = _clean_env_path("POPPLER_PATH")
     if poppler_path:
         convert_kwargs["poppler_path"] = poppler_path
 
@@ -224,7 +396,10 @@ def _default_ocr_fn(pdf_path: str, lang: Optional[str] = None) -> str:
     info_kwargs = {}
     if poppler_path:
         info_kwargs["poppler_path"] = poppler_path
-    page_count = int(pdfinfo_from_path(pdf_path, **info_kwargs).get("Pages", 0))
+    try:
+        page_count = int(pdfinfo_from_path(pdf_path, **info_kwargs).get("Pages", 0))
+    except Exception:
+        return ""
     if page_count <= 0:
         return ""
 
@@ -233,20 +408,26 @@ def _default_ocr_fn(pdf_path: str, lang: Optional[str] = None) -> str:
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for first_page in range(1, page_count + 1, batch_size):
             last_page = min(page_count, first_page + batch_size - 1)
-            pages = convert_from_path(
-                pdf_path, first_page=first_page, last_page=last_page,
-                **convert_kwargs,
-            )
+            try:
+                pages = convert_from_path(
+                    pdf_path, first_page=first_page, last_page=last_page,
+                    **convert_kwargs,
+                )
+            except Exception:
+                continue
             try:
                 parts.extend(pool.map(
-                    lambda image: pytesseract.image_to_string(
-                        image, lang=lang, config="--oem 1 --psm 6",
-                    ),
+                    lambda image, _lang=lang, _cfg=config: _ocr_image(image, _lang, _cfg),
                     pages,
                 ))
+            except Exception:
+                pass
             finally:
                 for image in pages:
-                    image.close()
+                    try:
+                        image.close()
+                    except Exception:
+                        pass
     return "\n".join(parts)
 
 

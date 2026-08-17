@@ -32,7 +32,7 @@ You must:
 6. Copy answers WORD-FOR-WORD exactly from the printed ANSWERS / answer key (Q&A PDF, end of chapter, or end of textbook).
 7. Generate TSV output only.
 8. Every question must be ONE ROW only.
-9. Extract EVERY language/script that appears in the PDF. Never translate. Never keep only one language.
+9. Extract only the selected textbook medium (LANGUAGE). Never translate. Never mix English-medium and Kannada-medium rows.
 10. question_text_en must be the FULL printed question stem. Never the question number alone. Never the answer-key line.
 
 ==================================================
@@ -68,7 +68,8 @@ DO NOT:
 - mix answers
 - skip long answers
 - skip essays
-- skip a language or script that appears in the PDF
+- skip the selected medium
+- mix English-medium and Kannada-medium questions in the same extract
 - translate questions, options, or printed answers
 - put an answer-key line into question_text_en
 - put only the question number into question_text_en
@@ -265,13 +266,26 @@ LANGUAGE RULES
 ==================================================
 
 NEVER translate questions, printed options, or printed answers.
-Copy each of them in the exact script they were printed in.
+Copy each of them in the exact script of the selected textbook medium.
 
-The PDF may contain more than one language (English plus any other script,
-or two or more scripts together). Extract EVERY question in EVERY language
-that appears. Do not keep only one language. Do not drop a script.
+The column name question_text_en is a FIELD ID only. It does NOT mean
+"write English". If LANGUAGE=kn, put Kannada in question_text_en. If
+LANGUAGE=en, put English in question_text_en. Same for options and answers.
 
-topic must be in the same language/script as that row's question.
+Medium and subject are independent:
+- LANGUAGE=kn → Kannada-medium textbook of SUBJECT={{SUBJECT}}. Extract
+  questions, options, and printed answers in Kannada only. Never translate
+  to English. Never add the English-medium version of the same question.
+- LANGUAGE=en → English-medium textbook of SUBJECT={{SUBJECT}}. Extract in
+  English only. Never add Kannada rows.
+- LANGUAGE=hi → Hindi script. Extract in Devanagari only.
+
+Do not extract the same question twice in two languages.
+Do not mix the two media in one TSV.
+
+Latin digits, chemical formulas, SI units, and proper names may appear
+inside a Kannada question — keep those fragments. The stem, options, and
+printed answer must still be the selected medium.
 
 LANGUAGE={{LANGUAGE}}
 If LANGUAGE is not auto, write easy_explanation and memory_tip in that language.
@@ -599,8 +613,13 @@ Ignore:
 - footers
 - watermarks
 - repeated titles
-- diagram images
 - long lesson theory that is not a question (except as support for a printed answer)
+
+When the printed question or answer is a figure / diagram / labelled drawing:
+- Keep the question stem as usual.
+- Put [DIAGRAM] in correct_answer (and two_to_five_correct_answer when it is a 2-5 mark question).
+- Copy any printed labels, measurements, or option letters next to [DIAGRAM].
+- Do not skip the question because it is a figure.
 
 Extract from BOTH kinds of upload:
 
@@ -668,7 +687,7 @@ SOURCE_TYPE=LBA_OR_TEXTBOOK
 NOW PROCESS THIS CONTENT
 ==================================================
 
-First COUNT all questions in this content — from a Q&A PDF and/or from the end of a textbook chapter, in EVERY language/script that appears. Then output EVERY question as a TSV row with:
+First COUNT all questions in this content — from a Q&A PDF and/or from the end of a textbook chapter — in the selected LANGUAGE medium only. Then output EVERY such question as a TSV row with:
 - the exact printed answer (from the ANSWERS section, end of chapter, or end of textbook)
 - a full easy_explanation (800–2000 characters, using the Step A–E structure)
 - a full memory_tip (500–1200 characters, using Parts 1–5)
