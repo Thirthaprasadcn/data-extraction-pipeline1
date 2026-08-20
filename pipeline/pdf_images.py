@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import os
 import re
 from pathlib import Path
@@ -15,6 +16,9 @@ _DIAGRAM_HINT = re.compile(
 
 DIAGRAM_COLUMN = "diagram_url"
 _SAFE_NAME = re.compile(r"^[\w.\-]+$")
+_MIN_SIDE = 80
+_MIN_PIXELS = 80 * 80
+_MIN_VARIANCE = 40.0
 
 
 def diagrams_root() -> Path:
@@ -59,9 +63,10 @@ def attach_diagram_links(
     needed = [i for i, row in enumerate(rows) if row_needs_diagram(row)]
     for row in rows:
         row.setdefault(DIAGRAM_COLUMN, "")
-    if not urls or not needed:
+    if not urls:
         return rows
-    for offset, row_index in enumerate(needed):
+    targets = needed if needed else list(range(min(len(rows), len(urls))))
+    for offset, row_index in enumerate(targets):
         if offset >= len(urls):
             break
         url = urls[offset]
@@ -71,7 +76,7 @@ def attach_diagram_links(
             value = row.get(key) or ""
             if "[DIAGRAM]" in value:
                 row[key] = value.replace("[DIAGRAM]", url, 1)
-            elif key == "correct_answer" and url not in value:
+            elif needed and key == "correct_answer" and url not in value:
                 row[key] = (value + ("\n" if value else "") + url).strip()
     return rows
 
@@ -80,15 +85,39 @@ def extract_pdf_images(
     pdf_path: str,
     dest_dir: str,
     max_pages: int = 40,
-    max_images: int = 60,
+    max_images: int = 80,
 ) -> List[Dict[str, str]]:
-    """Save printed figures as PNG/JPEG files and return their metadata."""
+    """Save printed figures as PNG files and return their metadata."""
     dest = Path(dest_dir)
     dest.mkdir(parents=True, exist_ok=True)
-    saved = _extract_embedded_images(pdf_path, dest, max_images)
-    if saved:
-        return saved
-    return _render_page_images(pdf_path, dest, max_pages, max_images)
+    embedded = _extract_embedded_images(pdf_path, dest, max_images)
+    if len(embedded) >= 2:
+        return embedded[:max_images]
+    rendered = _render_page_images(pdf_path, dest, max_pages, max_images)
+    seen = {item["filename"] for item in embedded}
+    for item in rendered:
+        if item["filename"] not in seen:
+            embedded.append(item)
+            seen.add(item["filename"])
+        if len(embedded) >= max_images:
+            break
+    return embedded[:max_images]
+
+
+def _is_useful_raster(picture) -> bool:
+    """Skip logos, masks, and blank white/black tiles."""
+    width, height = picture.size
+    if min(width, height) < _MIN_SIDE or width * height < _MIN_PIXELS:
+        return False
+    sample = picture.convert("L").resize((32, 32))
+    pixels = list(sample.getdata())
+    mean = sum(pixels) / len(pixels)
+    variance = sum((pixel - mean) ** 2 for pixel in pixels) / len(pixels)
+    if variance < _MIN_VARIANCE:
+        return False
+    if mean > 248 or mean < 8:
+        return False
+    return True
 
 
 def _extract_embedded_images(
@@ -133,7 +162,7 @@ def _render_page_images(
         return []
     poppler = os.environ.get("POPPLER_PATH", "").strip()
     info_kwargs = {"poppler_path": poppler} if poppler else {}
-    convert_kwargs = {"dpi": 150, **info_kwargs}
+    convert_kwargs = {"dpi": 180, **info_kwargs}
     try:
         page_count = int(pdfinfo_from_path(pdf_path, **info_kwargs).get("Pages", 0))
     except Exception:
@@ -150,9 +179,11 @@ def _render_page_images(
         return []
     try:
         for index, image in enumerate(pages, start=1):
+            if not _is_useful_raster(image):
+                continue
             filename = f"page_{index:02d}.png"
             path = dest / filename
-            image.save(path, format="PNG")
+            image.convert("RGB").save(path, format="PNG")
             out.append({"filename": filename, "page": str(index), "path": str(path)})
     finally:
         for image in pages:
@@ -164,13 +195,12 @@ def _render_page_images(
 
 
 def _write_image_bytes(dest: Path, stem: str, data: bytes) -> Optional[str]:
-    if len(data) < 80:
+    if len(data) < 400:
         return None
     try:
         from PIL import Image
-        import io
         with Image.open(io.BytesIO(data)) as picture:
-            if min(picture.size) < 40:
+            if not _is_useful_raster(picture):
                 return None
             filename = f"{stem}.png"
             picture.convert("RGB").save(dest / filename, format="PNG")

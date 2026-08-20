@@ -24,19 +24,49 @@ from pipeline.tsv_extractor import (
     WARNING_REQUEST_FAILED,
     WARNING_TRUNCATED,
     _extract_units,
+    _ANSWER_REQUIRED_DIRECTIVE,
+    _build_clients,
+    _build_gemini_client,
+    _count_printed_question_numbers,
     _deduplicate_and_limit,
+    _ensure_options_for_all_rows,
     _invalid_schema_rows,
     _is_answer_key_stub,
+    _looks_garbled_stem,
+    _looks_truncated_stem,
     _merge_tsv,
+    _more_questions_directive,
+    _section_question_floor,
+    _enrichment_is_wrong_script,
+    _has_step_pattern,
+    _questions_with_thin_enrichment,
+    filter_garbled_question_rows,
     _repair_model_tsv,
     filter_answer_key_stub_rows,
+    is_kannada_medium,
     normalize_mark_columns,
     _resolve_chapter_name,
     _resolve_keys,
     parse_tsv,
+    _GEMINI_OPENAI_BASE,
+    DEFAULT_GEMINI_MODEL,
 )
 
 HEADER = "\t".join(TSV_COLUMNS)
+
+
+_FULL_EXPL = (
+    "Step A: " + ("core idea and examples. " * 20)
+    + "Step B: " + ("method and why the answer is correct. " * 20)
+    + "Step C: daily-life analogy. "
+    + "Step D: 1. recap 2. recap 3. recap 4. recap 5. recap. "
+    + "Step E: exam scoring trick."
+)
+_FULL_TIP = (
+    "Part 1: mnemonic. " + ("story to remember. " * 40)
+    + "Part 2: remember this forever. Part 3: 1. tip 2. tip 3. tip. "
+    "Part 4: exam variations. Part 5: write this on the rough sheet first."
+)
 
 
 def _row(text: str) -> str:
@@ -46,6 +76,8 @@ def _row(text: str) -> str:
     # Options are populated so these rows count as complete; the missing-options
     # check has its own tests in test_tsv_options.py.
     values["options"] = '{"A":"first","B":"second","C":"third","D":"fourth"}'
+    values["easy_explanation"] = _FULL_EXPL
+    values["memory_tip"] = _FULL_TIP
     return "\t".join(values[c] for c in TSV_COLUMNS)
 
 
@@ -174,6 +206,28 @@ def test_ragged_rows_are_never_merged_into_shifted_columns():
     assert merged[1][TSV_COLUMNS.index("question_text_en")] == "Valid"
 
 
+def test_left_shifted_answer_and_enrichment_columns_are_realigned():
+    """A lone letter in options plus Step A in correct_answer is a column shift."""
+    values = {c: "" for c in TSV_COLUMNS}
+    values.update({
+        "question_text_en": "Select the statement which explains best parasitism.",
+        "marks": "1",
+        "question_type": "MCQ",
+        "difficulty": "Easy",
+        "cognitive_level": "Understanding",
+        "options": "D",
+        "correct_answer": "Step A: Parasitism is a type of interaction between two organisms.",
+        "easy_explanation": "Part 1: Mnemonic: 'Parasite takes, host aches.' Part 2: Story.",
+        "memory_tip": "",
+    })
+    raw = HEADER + "\n" + "\t".join(values[c] for c in TSV_COLUMNS)
+    row = dict(zip(TSV_COLUMNS, parse_tsv(_merge_tsv([raw]))[1]))
+    assert row["correct_answer"] == "D"
+    assert row["easy_explanation"].startswith("Step A:")
+    assert "Part 1:" in row["memory_tip"]
+    assert row["options"] != "D"
+
+
 def test_missing_trailing_enrichment_columns_are_padded():
     """A 14-column row that stops at easy_explanation should still be kept."""
     cells = [""] * len(TSV_COLUMNS)
@@ -246,7 +300,7 @@ def test_mark_type_and_option_columns_are_normalized():
     row = dict(zip(TSV_COLUMNS, parse_tsv(normalize_mark_columns(raw))[1]))
     assert row["marks"] == "3"
     assert row["question_type"] == "LA"
-    assert row["options"] == ""
+    assert "right" in row["options"]
     assert row["two_to_five_options"]
     assert row["correct_answer"] == "A"
     assert row["two_to_five_correct_answer"] == "A"
@@ -277,6 +331,86 @@ def test_short_answer_in_correct_answer_is_copied_without_options():
     assert row["correct_answer"] == "Because chlorophyll absorbs light."
     assert row["two_to_five_correct_answer"] == "Because chlorophyll absorbs light."
     assert row["options"] == ""
+
+
+def test_descriptive_stem_misclassified_as_mcq_is_repaired_to_short_answer():
+    stems = [
+        "Find the area of the region bounded by the ellipse 2x^2/16.",
+        "Explain the process of photosynthesis in green plants.",
+        "What are the main causes of the French Revolution?",
+        "Describe the water cycle and its importance to the environment.",
+        "List the fundamental rights guaranteed by the Indian Constitution.",
+        "How does the digestive system work in human beings?",
+        "Why is biodiversity important for the ecosystem?",
+        "Who was Mahatma Gandhi and what role did he play in Indian independence?",
+        "ವಿವರಿಸಿ: ಭಾರತದ ಸಂವಿಧಾನದ ಮುಖ್ಯ ಲಕ್ಷಣಗಳು",
+    ]
+    for stem in stems:
+        values = {c: "" for c in TSV_COLUMNS}
+        values.update({
+            "question_text_en": stem,
+            "marks": "1",
+            "question_type": "MCQ",
+            "correct_answer": "A",
+        })
+        raw = HEADER + "\n" + "\t".join(values[c] for c in TSV_COLUMNS)
+        row = dict(zip(TSV_COLUMNS, parse_tsv(_merge_tsv([raw]))[1]))
+        assert row["marks"] == "2", f"Should reclassify: {stem[:50]}"
+        assert row["question_type"] == "SA", f"Should be SA: {stem[:50]}"
+
+
+def _mcq_row(question: str, answer: str = "A", options: str = "") -> str:
+    values = {c: "" for c in TSV_COLUMNS}
+    values.update({
+        "question_text_en": question,
+        "marks": "1",
+        "question_type": "MCQ",
+        "correct_answer": answer,
+        "options": options,
+        "easy_explanation": _FULL_EXPL,
+        "memory_tip": _FULL_TIP,
+    })
+    return "\t".join(values[c] for c in TSV_COLUMNS)
+
+
+class OptionsFillClient:
+    """First response omits MCQ options; the fill request supplies them."""
+
+    def __init__(self):
+        self.requests = []
+        self.chat = self
+
+    @property
+    def completions(self):
+        return self
+
+    def create(self, **kwargs):
+        self.requests.append(kwargs)
+        prompt = kwargs["messages"][-1]["content"]
+        question = "Which is the smallest prime?"
+        if "OPTIONS FILL REQUIRED" in prompt:
+            body = _mcq_row(
+                question,
+                "B",
+                '{"A":"4","B":"2","C":"6","D":"8"}',
+            )
+        else:
+            body = _mcq_row(question, "B", "")
+        return _FakeStream(f"{HEADER}\n{body}", False)
+
+
+def test_missing_mcq_options_are_filled_on_a_follow_up_request():
+    client = OptionsFillClient()
+    out = _extract_units(
+        client, [("Ch1", "text about primes")],
+        "10", "Math", "Only 1 Mark", "gpt-4o-mini", 16000,
+        "auto", "KARNATAKA_STATE", 1, 0, 0, False,
+    )
+    assert len(client.requests) == 2
+    assert any("OPTIONS FILL REQUIRED" in r["messages"][-1]["content"] for r in client.requests)
+    row = dict(zip(TSV_COLUMNS, parse_tsv(out.tsv)[1]))
+    assert "2" in row["options"]
+    assert row["correct_answer"] == "B"
 
 
 def test_merge_does_not_blank_non_mcq_answers():
@@ -516,7 +650,15 @@ def _descriptive_row(question: str, answer: str = "") -> str:
         "cognitive_level": "Understanding",
         "correct_answer": answer,
         "two_to_five_correct_answer": answer,
+        "easy_explanation": _FULL_EXPL,
+        "memory_tip": _FULL_TIP,
     })
+    if answer:
+        values["options"] = (
+            '{"A":"' + answer + '","B":"A different process",'
+            '"C":"None of the above","D":"All of the above"}'
+        )
+        values["two_to_five_options"] = values["options"]
     return "\t".join(values[c] for c in TSV_COLUMNS)
 
 
@@ -554,6 +696,7 @@ def test_missing_long_answers_are_filled_on_a_follow_up_request():
     row = dict(zip(TSV_COLUMNS, parse_tsv(out.tsv)[1]))
     assert row["correct_answer"] == "Plants make food using sunlight."
     assert row["two_to_five_correct_answer"] == "Plants make food using sunlight."
+    assert row["options"]
 
 
 def test_answer_key_lines_are_not_treated_as_questions():
@@ -585,3 +728,248 @@ def test_merge_drops_answer_key_stub_rows():
     merged = _merge_tsv([tsv])
     questions = [r[TSV_COLUMNS.index("question_text_en")] for r in parse_tsv(merged)[1:]]
     assert questions == ["Write two negative integers."]
+
+
+def test_no_maximum_keeps_every_printed_question():
+    source = "\n".join([HEADER, _row("Q1"), _row("Q2"), _row("Q3")])
+    rows = parse_tsv(_deduplicate_and_limit(source, 0))
+    assert [r[TSV_COLUMNS.index("question_text_en")] for r in rows[1:]] == ["Q1", "Q2", "Q3"]
+
+
+def test_answer_directive_copies_only_this_pdf():
+    text = _ANSWER_REQUIRED_DIRECTIVE
+    assert "THIS PDF ONLY" in text
+    assert "Do not invent extra questions" in text
+    assert "another chapter answer" not in text
+
+
+def test_more_questions_directive_does_not_impose_a_quota():
+    text = _more_questions_directive(["Define osmosis."])
+    assert "20-80" not in text
+    assert "Do NOT invent questions" in text
+    assert "FULL printed stem" in text
+
+
+def test_fill_in_the_blank_stems_are_kept_and_truncated_ones_are_flagged():
+    assert not _is_answer_key_stub("13. ______ ಭಿನ್ನರಾಶಿಯನ್ನು ಸರಳರೂಪಕ್ಕೆ ಇಳಿಸಿ")
+    assert _looks_truncated_stem("13. ______ ಡಾ_ ದಿ")
+    assert not _looks_truncated_stem("13. ______ ನಲ್ಲಿ ಭಿನ್ನರಾಶಿಗಳನ್ನು ಸರಳರೂಪಕ್ಕೆ ಇಳಿಸಿ.")
+
+
+def test_jammed_lookalike_stems_are_dropped():
+    junk = "ಪ್ರಚೋಕರ್ಗಳುಗೆ1cmಇತವಳದಖಖಿಗೋನಸಬರಸಕತಗಿಯಯ"
+    assert _looks_garbled_stem(junk)
+    real = "ಚೌಕದ ಬಾಹು 1 cm ಆದರೆ ಅದರ ವಿಸ್ತೀರ್ಣ ಎಷ್ಟು?"
+    assert not _looks_garbled_stem(real)
+    tsv = f"{HEADER}\n{_row(junk)}\n{_row(real)}"
+    output, rejected = filter_garbled_question_rows(tsv)
+    assert rejected == 1
+    questions = [r[TSV_COLUMNS.index("question_text_en")] for r in parse_tsv(output)[1:]]
+    assert questions == [real]
+
+
+def test_english_enrichment_is_wrong_for_a_non_english_medium():
+    english = "Step A: A square is a geometric shape with all sides equal. " * 4
+    native = "ಹಂತ ಎ: ಚೌಕವು ನಾಲ್ಕು ಸಮ ಬಾಹುಗಳನ್ನು ಹೊಂದಿರುವ ಆಕಾರ. " * 4
+    assert _enrichment_is_wrong_script(english, "kn") is True
+    assert _enrichment_is_wrong_script(native, "kn") is False
+    assert _enrichment_is_wrong_script(english, "en") is False
+
+
+
+def test_printed_question_numbers_drive_the_extract_floor():
+    body = "\n".join(f"{i}. What is item {i}?" for i in range(1, 21))
+    assert _count_printed_question_numbers(body) == 20
+    assert _section_question_floor(body) >= 20
+
+
+def test_copy_only_floor_uses_printed_count_not_text_length():
+    body = "\n".join(f"{i}. What is item {i}?" for i in range(1, 6))
+    body += "\n" + ("padding paragraph " * 500)
+    assert _count_printed_question_numbers(body) == 5
+    assert _section_question_floor(body, copy_only=True) == 5
+    assert _section_question_floor(body, copy_only=False) >= 12
+
+
+def test_copy_only_mode_does_not_synthesize_options():
+    values = {c: "" for c in TSV_COLUMNS}
+    values.update({
+        "question_text_en": "What are the three important components of biodiversity?",
+        "marks": "2",
+        "question_type": "SA",
+        "correct_answer": "Genetic diversity, species diversity, and ecosystem diversity.",
+        "two_to_five_correct_answer": "Genetic diversity, species diversity, and ecosystem diversity.",
+    })
+    raw = HEADER + "\n" + "\t".join(values[c] for c in TSV_COLUMNS)
+    row = dict(zip(TSV_COLUMNS, parse_tsv(_ensure_options_for_all_rows(raw, synthesize_missing=False))[1]))
+    assert row["options"] == ""
+    assert row["two_to_five_options"] == ""
+
+
+def test_similar_fill_in_the_blank_stems_are_not_collapsed():
+    source = "\n".join([
+        HEADER,
+        _row("1. ______ ನಲ್ಲಿ ಸರಳರೂಪಕ್ಕೆ ಇಳಿಸಿ ಅರ್ಧ"),
+        _row("2. ______ ನಲ್ಲಿ ಸರಳರೂಪಕ್ಕೆ ಇಳಿಸಿ ಕಾಲು"),
+        _row("3. ______ ನಲ್ಲಿ ಸರಳರೂಪಕ್ಕೆ ಇಳಿಸಿ ಮೂರುನಾಲ್ಕು"),
+    ])
+    rows = parse_tsv(_deduplicate_and_limit(source, 0))
+    assert len(rows) - 1 == 3
+
+
+def test_thin_explanations_are_detected():
+    values = {c: "" for c in TSV_COLUMNS}
+    values.update({
+        "question_text_en": "What is biodiversity?",
+        "marks": "2",
+        "correct_answer": "Variety of life.",
+        "easy_explanation": "It means many living things.",
+        "memory_tip": "Remember bio.",
+    })
+    raw = HEADER + "\n" + "\t".join(values[c] for c in TSV_COLUMNS)
+    assert not _has_step_pattern("It means many living things.")
+    assert _questions_with_thin_enrichment(raw) == ["What is biodiversity?"]
+    assert _has_step_pattern(_FULL_EXPL)
+
+
+def test_ensure_options_fills_every_question_including_short_answers():
+    values = {c: "" for c in TSV_COLUMNS}
+    values.update({
+        "question_text_en": "What are the three important components of biodiversity?",
+        "marks": "2",
+        "question_type": "SA",
+        "correct_answer": "Genetic diversity, species diversity, and ecosystem diversity.",
+        "two_to_five_correct_answer": "Genetic diversity, species diversity, and ecosystem diversity.",
+    })
+    raw = HEADER + "\n" + "\t".join(values[c] for c in TSV_COLUMNS)
+    row = dict(zip(TSV_COLUMNS, parse_tsv(_ensure_options_for_all_rows(raw))[1]))
+    assert "Genetic diversity" in row["options"]
+    assert row["two_to_five_options"]
+
+
+def test_similar_math_stems_with_different_numbers_are_kept():
+    source = "\n".join([
+        HEADER,
+        _row("Find the area of the region bounded by the ellipse 2x^2/16 + 2y^2/9 = 1."),
+        _row("Find the area of the region bounded by the ellipse 2x^2/14 + 2y^2/9 = 1."),
+        _row("Find the area of the region bounded by the ellipse 2x^2/25 + 2y^2/4 = 1."),
+    ])
+    rows = parse_tsv(_deduplicate_and_limit(source, 0))
+    assert len(rows) - 1 == 3
+
+
+def test_maximum_mode_retries_when_first_round_is_garbled():
+    """Garbled Kannada stems used to abort Maximum mode at 0-2 rows."""
+    junk = "ಪ್ರಚೋಕರ್ಗಳುಗೆ1cmಇತವಳದಖಖಿಗೋನಸಬರಸಕತಗಿಯಯ"
+
+    class SeqClient(FakeClient):
+        def create(self, **kwargs):
+            self.requests.append(kwargs)
+            prompt = kwargs["messages"][-1]["content"]
+            if "GENERATION CONTINUATION" not in prompt:
+                return _FakeStream(f"{HEADER}\n{_row(junk)}", False)
+            return _FakeStream(f"{HEADER}\n{_row('Q' + str(len(self.requests)))}", False)
+
+    client = SeqClient()
+    out = _extract_units(
+        client, [("Full", "chapter body " * 40)], "5", "Science", "All Questions",
+        "gpt-4o-mini", 16000, "kn", "KARNATAKA_STATE", 1,
+        70, 80, True, True,
+    )
+    assert len(client.requests) > 5
+    questions = [r[TSV_COLUMNS.index("question_text_en")] for r in parse_tsv(out.tsv)[1:]]
+    assert any(q.startswith("Q") for q in questions)
+    assert len(questions) >= 5
+
+
+def test_maximum_mode_uses_mixed_marks_not_band_fan_out():
+    client = FakeClient()
+    out = _extract_units(
+        client, [("Full", "chapter body " * 40)], "5", "Science", "All Questions",
+        "gpt-4o-mini", 16000, "en", "KARNATAKA_STATE", 5,
+        70, 80, True, True,
+    )
+    assert out.requests_made == 1
+    prompts = [r["messages"][-1]["content"] for r in client.requests]
+    assert any("MAXIMUM QUESTION GENERATION MODE" in p for p in prompts)
+    assert any("VOLUME ROW FORMAT" in p for p in prompts)
+    assert not any("ONLY the 1 Mark questions" in p for p in prompts)
+
+
+def test_mark_bands_are_not_relabelled_as_one_mark():
+    """Each fan-out band must keep its own marks, even if the model writes 1."""
+    client = FakeClient()
+    out = _extract_units(
+        client, [("Full", "chapter body " * 40)], "5", "Science", "All Questions",
+        "gpt-4o-mini", 16000, "en", "KARNATAKA_STATE", 5,
+        0, 0, True, False,
+    )
+    marks = {
+        row[TSV_COLUMNS.index("marks")]
+        for row in parse_tsv(out.tsv)[1:]
+        if len(row) > TSV_COLUMNS.index("marks")
+    }
+    assert marks >= {"1", "2", "3", "5"}
+
+
+def test_limit_mark_share_keeps_rows_under_the_cap():
+    from pipeline.tsv_extractor import _limit_mark_share, _mark_counts
+    rows = [HEADER]
+    for i in range(10):
+        rows.append(_row(f"One mark question {i}"))
+    tsv = _limit_mark_share("\n".join(rows), 10, "All Questions")
+    counts = _mark_counts(tsv)
+    assert counts.get("1", 0) == 10
+
+
+def test_limit_mark_share_trims_only_when_over_the_cap():
+    from pipeline.tsv_extractor import _limit_mark_share
+    rows = [HEADER]
+    for i in range(30):
+        rows.append(_row(f"One mark question {i}"))
+    tsv = _limit_mark_share("\n".join(rows), 10, "All Questions")
+    assert max(0, len(parse_tsv(tsv)) - 1) == 10
+
+
+def test_section_mode_keeps_asking_until_printed_questions_are_extracted():
+    numbered = "\n".join(f"{i}. What is number {i}?" for i in range(1, 16))
+    client = FakeClient()
+    _extract_units(
+        client, [("S1", numbered)], "5", "Science", "All Questions",
+        "gpt-4o-mini", 16000, "en", "KARNATAKA_STATE", 1,
+        0, 0, False, False,
+    )
+    assert len(client.requests) > 1
+
+
+def test_is_kannada_medium():
+    assert is_kannada_medium("kn") is True
+    assert is_kannada_medium("Kannada") is True
+    assert is_kannada_medium("en") is False
+    assert is_kannada_medium("auto") is False
+
+
+def test_gemini_client_uses_google_openai_compat_base():
+    client = _build_gemini_client("test-key")
+    assert client is not None
+    assert str(client.base_url).rstrip("/") == _GEMINI_OPENAI_BASE.rstrip("/")
+    built = _build_clients(["test-key"], provider="gemini")
+    assert len(built) == 1
+    assert str(built[0].base_url).rstrip("/") == _GEMINI_OPENAI_BASE.rstrip("/")
+    assert DEFAULT_GEMINI_MODEL == "gemini-2.5-flash"
+
+
+def test_kannada_script_polish_uses_gpt4o_correction_client():
+    extract_client = FakeClient()
+    correction_client = FakeClient()
+    _extract_units(
+        extract_client, [("Full", "chapter body")], "5", "Science", "All Questions",
+        "gemini-2.5-flash", 16000, "kn", "KARNATAKA_STATE", 1,
+        0, 0, False, False,
+        correction_client, "gpt-4o",
+    )
+    extract_prompts = [r["messages"][-1]["content"] for r in extract_client.requests]
+    correction_prompts = [r["messages"][-1]["content"] for r in correction_client.requests]
+    assert any("SCRIPT ACCURACY" in p for p in correction_prompts)
+    assert not any("SCRIPT ACCURACY" in p for p in extract_prompts)
+    assert all(r["model"] == "gpt-4o" for r in correction_client.requests)

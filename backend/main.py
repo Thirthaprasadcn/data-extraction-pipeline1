@@ -49,8 +49,15 @@ from pydantic import BaseModel
 from pipeline.pdf_extract import (
     _fast_text_pypdf,
     extract_pdf_text,
+    needs_visual_read,
+    resolve_pdf_source_type,
     sanitize_extracted_text,
     split_pdf_into_sections,
+)
+from pipeline.page_transcribe import (
+    extraction_deployment_name,
+    transcribe_pdf_pages,
+    vision_client_for,
 )
 from pipeline.pdf_images import (
     DIAGRAM_COLUMN,
@@ -62,14 +69,18 @@ from pipeline.pdf_images import (
 from pipeline.ingester import _extract_text_layer
 from pipeline.tsv_extractor import (
     TSV_COLUMNS,
+    DEFAULT_GEMINI_MODEL,
     InputTooLargeError,
     extract_tsv,
     extract_tsv_chapterwise,
     extract_tsv_sectionwise,
+    is_kannada_medium,
     merge_tsv_parts,
     parse_tsv,
     tsv_sheets_to_workbook,
     tsv_to_workbook,
+    _build_azure_client,
+    _build_gemini_client,
 )
 
 # ---------------------------------------------------------------------------
@@ -142,11 +153,20 @@ if _azure_key and _azure_endpoint:
         "api_version": _env("AZURE_OPENAI_API_VERSION", "2024-10-21"),
     }
 
+GEMINI_MODEL = _env("GEMINI_MODEL", DEFAULT_GEMINI_MODEL) or DEFAULT_GEMINI_MODEL
+GEMINI_API_KEYS = [
+    k for k in (
+        _env("GEMINI_API_KEY") or _env("GEMINI_API_KEY_1"),
+        _env("GEMINI_API_KEY_2"), _env("GEMINI_API_KEY_3"),
+        _env("GEMINI_API_KEY_4"), _env("GEMINI_API_KEY_5"),
+    ) if k
+]
+
 APP_PASSWORD = _env("APP_PASSWORD")
 MAX_UPLOAD_MB = _env_int("MAX_UPLOAD_MB", 30)
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
-MIN_QUESTIONS_PER_PDF = _env_int("MIN_QUESTIONS_PER_PDF", 70)
-MAX_QUESTIONS_PER_PDF = _env_int("MAX_QUESTIONS_PER_PDF", 80)
+MIN_QUESTIONS_PER_PDF = _env_int("MIN_QUESTIONS_PER_PDF", 80)
+MAX_QUESTIONS_PER_PDF = _env_int("MAX_QUESTIONS_PER_PDF", 100)
 _ALLOWED_ORIGINS_RAW = _env("ALLOWED_ORIGINS")
 ALLOWED_ORIGINS = [o.strip() for o in _ALLOWED_ORIGINS_RAW.split(",") if o.strip()]
 
@@ -165,6 +185,24 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s %(message)s",
 )
 _LOG_JSON = _env("LOG_JSON", "0") == "1"
+
+
+# #region agent log
+def _agent_dbg(hypothesis_id: str, location: str, message: str, data: dict | None = None) -> None:
+    try:
+        payload = {
+            "sessionId": "56cf54",
+            "hypothesisId": hypothesis_id,
+            "location": location,
+            "message": message,
+            "data": data or {},
+            "timestamp": int(time.time() * 1000),
+        }
+        with open(Path(__file__).resolve().parent.parent / "debug-56cf54.log", "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+# #endregion
 
 
 def log_event(event: str, **fields) -> None:
@@ -201,10 +239,10 @@ if not APP_PASSWORD:
         "APP_PASSWORD is unset — /api/extract_tsv and /api/export_tsv are "
         "UNAUTHENTICATED. Set it before exposing this publicly."
     )
-if not OPENAI_API_KEYS and not AZURE_OPENAI_CONFIG and not ANTHROPIC_API_KEYS:
+if not OPENAI_API_KEYS and not AZURE_OPENAI_CONFIG and not ANTHROPIC_API_KEYS and not GEMINI_API_KEYS:
     logger.warning(
-        "No LLM API key configured — extraction will fail. Set OPENAI_API_KEY "
-        "or AZURE_OPENAI_API_KEY in the backend .env file."
+        "No LLM API key configured — extraction will fail. Set OPENAI_API_KEY, "
+        "AZURE_OPENAI_API_KEY, or GEMINI_API_KEY in the backend .env file."
     )
 elif not OPENAI_API_KEYS and AZURE_OPENAI_CONFIG:
     logger.info("OPENAI_API_KEY is unset — using Azure OpenAI as the primary provider.")
@@ -335,22 +373,31 @@ def get_config() -> dict:
         "tsv_models": TSV_MODELS,
         "levels": LEVELS,
         "extraction_modes": [
-            {"id": "complete", "label": "Maximum — parallel page sections (recommended)"},
-            {"id": "fast", "label": "Fast — parallel by mark (single chapter)"},
+            {"id": "complete", "label": "Maximum — keep generating until about 100 questions"},
+        ],
+        "pdf_source_types": [
+            {"id": "auto", "label": "Auto-detect (textbook vs LBA / Q&A booklet)"},
+            {"id": "textbook", "label": "Textbook chapter — generate up to ~100 questions"},
+            {"id": "lba", "label": "LBA / Q&A booklet — copy printed questions & answers only"},
         ],
         # Lets the UI show a password field only when the gate is actually on,
         # and skip asking for an API key when the server already has one.
         "auth_required": bool(APP_PASSWORD),
         "server_key_configured": bool(
-            OPENAI_API_KEYS or AZURE_OPENAI_CONFIG or ANTHROPIC_API_KEYS
+            OPENAI_API_KEYS or AZURE_OPENAI_CONFIG or ANTHROPIC_API_KEYS or GEMINI_API_KEYS
         ),
         # How many API key slots are filled in — lets the UI say
         # "extracting with N keys in parallel" instead of just yes/no.
         "server_key_count": len(OPENAI_API_KEYS) if OPENAI_API_KEYS else (
-            1 if AZURE_OPENAI_CONFIG or ANTHROPIC_API_KEYS else 0
+            len(GEMINI_API_KEYS) if GEMINI_API_KEYS else (
+                1 if AZURE_OPENAI_CONFIG or ANTHROPIC_API_KEYS else 0
+            )
         ),
         "fallback_configured": bool(AZURE_OPENAI_CONFIG or ANTHROPIC_API_KEYS),
         "llm_provider": "azure" if USE_AZURE_AS_PRIMARY else "openai",
+        "kannada_extraction_model": GEMINI_MODEL,
+        "kannada_correction_model": "gpt-4o",
+        "gemini_configured": bool(GEMINI_API_KEYS),
         "question_target": {
             "minimum": MIN_QUESTIONS_PER_PDF,
             "maximum": MAX_QUESTIONS_PER_PDF,
@@ -369,10 +416,11 @@ QUESTION_SELECTIONS = [
 
 # Model presets. The field is a free-text combo box, so this is a shortlist.
 TSV_MODELS = [
-    "gpt-4o-mini",    # fastest & cheapest
-    "gpt-4o",         # higher quality
-    "gpt-4.1-mini",   # high daily quota, larger output ceiling
-    "gpt-4.1",        # largest output ceiling
+    "gemini-2.5-flash",  # default for Kannada-medium extraction
+    "gpt-4o",            # English extraction + Kannada wording correction
+    "gpt-4o-mini",
+    "gpt-4.1-mini",
+    "gpt-4.1",
 ]
 
 # Subject lists by level. Every school subject is offered in both English
@@ -607,14 +655,28 @@ async def extract_tsv_endpoint(
     question_selection: str = Form("All Questions"),
     language: str = Form("auto"),
     board_id: str = Form("KARNATAKA_STATE"),
-    model: str = Form("gpt-4o-mini"),
+    model: str = Form("gpt-4o"),
     api_key: str = Form(""),
     max_tokens: int = Form(16000),
     mode: str = Form("complete"),
+    pdf_source_type: str = Form("auto"),
 ) -> dict:
     run_id = uuid.uuid4().hex[:12]
     started = time.monotonic()
-    resolved_keys, provider = _resolve_api_keys(api_key)
+    kannada = is_kannada_medium(language)
+    if kannada:
+        if not GEMINI_API_KEYS:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Kannada-medium extraction uses Gemini 2.5 Flash. "
+                    "Set GEMINI_API_KEY in the backend .env file."
+                ),
+            )
+        resolved_keys, provider = GEMINI_API_KEYS, "gemini"
+        model = GEMINI_MODEL
+    else:
+        resolved_keys, provider = _resolve_api_keys(api_key)
 
     data = await _read_capped(file, MAX_UPLOAD_BYTES)
     if not data:
@@ -644,7 +706,55 @@ async def extract_tsv_endpoint(
         # raises on a corrupt or non-PDF payload rather than returning empty.
         # Without this guard that surfaces as an unhandled 500 + stack trace.
         try:
-            pdf_text = extract_pdf_text(tmp_path, language=language)
+            transcribe_fn = None
+            extract_azure = dict(AZURE_OPENAI_CONFIG or {})
+            gpt4o = extraction_deployment_name(AZURE_OPENAI_CONFIG) or "gpt-4o"
+            if extract_azure:
+                extract_azure["deployment"] = gpt4o
+            correction_client = None
+            correction_model = ""
+            vision_model = ""
+            if kannada:
+                gemini_client = _build_gemini_client(resolved_keys[0])
+                if not gemini_client:
+                    raise HTTPException(
+                        status_code=503,
+                        detail="GEMINI_API_KEY is set but a Gemini client could not be created.",
+                    )
+                vision_model = GEMINI_MODEL
+                def transcribe_fn(path, _client=gemini_client, _model=GEMINI_MODEL, _lang=language):
+                    return transcribe_pdf_pages(path, _client, _model, _lang, azure_config=None)
+                if AZURE_OPENAI_CONFIG:
+                    correction_client = _build_azure_client(extract_azure)
+                    correction_model = gpt4o
+                log_event("extract.vision_read", run_id=run_id, model=vision_model, provider="gemini")
+            else:
+                if USE_AZURE_AS_PRIMARY:
+                    model = gpt4o
+                vision_client, vision_model = vision_client_for(
+                    AZURE_OPENAI_CONFIG, deployment=gpt4o,
+                )
+                if language.strip().lower() != "en" and vision_client and vision_model:
+                    def transcribe_fn(path, _client=vision_client, _model=vision_model, _lang=language, _cfg=extract_azure):
+                        return transcribe_pdf_pages(path, _client, _model, _lang, azure_config=_cfg)
+                    log_event("extract.vision_read", run_id=run_id, model=vision_model)
+                elif language.strip().lower() not in ("", "en"):
+                    log_event("extract.vision_skipped", run_id=run_id)
+            # #region agent log
+            _agent_dbg("H1", "backend/main.py:extract_start", "extract config", {
+                "run_id": run_id, "language": language, "mode": mode, "model": model,
+                "gpt4o": gpt4o, "azure_deployment": (extract_azure or {}).get("deployment"),
+                "vision_attached": transcribe_fn is not None, "vision_model": vision_model or "",
+                "want_en": language.strip().lower() == "en",
+                "provider": provider, "kannada": kannada,
+                "correction_model": correction_model,
+            })
+            # #endregion
+            pdf_text = extract_pdf_text(
+                tmp_path, language=language, transcribe_fn=transcribe_fn,
+            )
+        except HTTPException:
+            raise
         except Exception as exc:
             name = type(exc).__name__
             if _is_ocr_failure(exc):
@@ -656,6 +766,17 @@ async def extract_tsv_endpoint(
                     else _OCR_MISSING_DETAIL
                 )
                 raise HTTPException(status_code=503, detail=detail)
+            lowered = str(exc).lower()
+            if "deployment" in lowered or "vision" in lowered or "image_url" in lowered:
+                log_event("extract.vision_failed", run_id=run_id, error=str(exc)[:300])
+                raise HTTPException(
+                    status_code=503,
+                    detail=(
+                        "Could not read the textbook pages. For Kannada medium set "
+                        "GEMINI_API_KEY. For other media set AZURE_VISION_DEPLOYMENT "
+                        "in .env to the GPT-4o deployment name in Azure AI Foundry."
+                    ),
+                )
             log_event("extract.unreadable", run_id=run_id, error=str(exc)[:200])
             raise HTTPException(
                 status_code=400,
@@ -685,25 +806,54 @@ async def extract_tsv_endpoint(
         )
 
         try:
-            # Always split into page/text sections so several LLM requests run
-            # in parallel. A single request tops out around 10-15 questions.
-            sections = split_pdf_into_sections(
-                tmp_path, pdf_text,
-                desired_sections=max(len(resolved_keys) * 2, 8),
-                max_pages=2,
-                max_chars=10_000,
+            resolved_source = resolve_pdf_source_type(pdf_text, pdf_source_type)
+            textbook_mode = resolved_source == "textbook"
+            log_event(
+                "extract.source_type",
+                run_id=run_id,
+                requested=pdf_source_type,
+                resolved=resolved_source,
             )
+            if textbook_mode:
+                # Textbook: full chapter parts + generate grounded questions.
+                sections = split_pdf_into_sections(
+                    tmp_path, pdf_text,
+                    desired_sections=6,
+                    max_pages=40,
+                    max_chars=48_000,
+                    volume_mode=True,
+                    source_type="textbook",
+                )
+                generate_from_content = True
+                min_questions = MIN_QUESTIONS_PER_PDF
+                max_questions = MAX_QUESTIONS_PER_PDF
+            else:
+                # LBA / Q&A booklet: only the printed question paper + answers.
+                sections = split_pdf_into_sections(
+                    tmp_path, pdf_text,
+                    desired_sections=4,
+                    max_pages=40,
+                    max_chars=48_000,
+                    volume_mode=False,
+                    source_type="lba",
+                )
+                generate_from_content = False
+                min_questions = 0
+                max_questions = 0
             if not sections:
                 sections = [("Full chapter", pdf_text)]
             outcome = extract_tsv_sectionwise(
                 sections, class_value, subject, question_selection,
-                api_keys=resolved_keys, model=model, max_tokens=int(max_tokens),
+                api_keys=resolved_keys, model=model, max_tokens=min(int(max_tokens), 16384),
                 language=language, board_id=board_id, chapter_name=chapter_name,
-                min_questions=MIN_QUESTIONS_PER_PDF,
-                max_questions=MAX_QUESTIONS_PER_PDF,
+                min_questions=min_questions,
+                max_questions=max_questions,
                 provider=provider,
-                anthropic_keys=ANTHROPIC_API_KEYS or None,
-                azure_config=AZURE_OPENAI_CONFIG,
+                anthropic_keys=None if kannada else (ANTHROPIC_API_KEYS or None),
+                azure_config=None if kannada else extract_azure,
+                generate_from_content=generate_from_content,
+                correction_client=correction_client if kannada else None,
+                correction_model=correction_model if kannada else "",
             )
             tsv = outcome.tsv
             try:
@@ -764,6 +914,21 @@ async def extract_tsv_endpoint(
         pdf_chars=len(pdf_text),
         duration_s=round(time.monotonic() - started, 1),
     )
+    # #region agent log
+    first_q = (rows[0].get("question_text_en") if rows else "") or ""
+    first_expl = (rows[0].get("easy_explanation") if rows else "") or ""
+    first_tip = (rows[0].get("memory_tip") if rows else "") or ""
+    _agent_dbg("H4", "backend/main.py:extract_done", "extract result", {
+        "run_id": run_id, "rows": len(rows), "requests": outcome.requests_made,
+        "warnings": [getattr(w, "kind", "") for w in outcome.warnings][:8],
+        "q_preview": first_q[:80], "q_spaces": first_q.count(" "),
+        "expl_latin": sum(1 for c in first_expl if "A" <= c <= "Z" or "a" <= c <= "z"),
+        "expl_nonlatin": sum(1 for c in first_expl if ord(c) > 127),
+        "tip_latin": sum(1 for c in first_tip if "A" <= c <= "Z" or "a" <= c <= "z"),
+        "tip_nonlatin": sum(1 for c in first_tip if ord(c) > 127),
+        "pdf_chars": len(pdf_text), "pdf_preview": (pdf_text or "")[:80].replace("\n", " "),
+    })
+    # #endregion
     return {
         "tsv": tsv,
         "columns": cols,
@@ -786,6 +951,7 @@ async def extract_tsv_endpoint(
             {"filename": img["filename"], "url": f"{public_base}/api/diagrams/{run_id}/{img['filename']}"}
             for img in diagram_files if img.get("filename")
         ],
+        "pdf_source_type": resolved_source,
     }
 
 

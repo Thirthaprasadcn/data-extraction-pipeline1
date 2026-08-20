@@ -25,6 +25,8 @@ import io
 import os
 import tempfile
 import threading
+import unicodedata
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -264,6 +266,44 @@ def _tessdata_dir() -> str:
     return _materialize_tessdata(source)
 
 
+_ACCURATE_PACK_MIN_BYTES = 6_000_000
+_ACCURATE_PACK_URL = (
+    "https://github.com/tesseract-ocr/tessdata_best/raw/main/{pack}.traineddata"
+)
+
+
+def _ensure_accurate_pack(pack: str) -> None:
+    """Replace the small fast pack with the accurate LSTM model when needed."""
+    pack = (pack or "").strip()
+    if not pack or pack in {"eng", "osd"}:
+        return
+    dest_dir = Path(_tessdata_dir() or _local_tessdata_cache())
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / f"{pack}.traineddata"
+    size = dest.stat().st_size if dest.is_file() else 0
+    if size >= _ACCURATE_PACK_MIN_BYTES:
+        return
+    if 0 < size < 100_000:
+        return
+    url = _ACCURATE_PACK_URL.format(pack=pack)
+    tmp = dest.with_suffix(".traineddata.download")
+    try:
+        urllib.request.urlretrieve(url, tmp)
+        if tmp.stat().st_size < _ACCURATE_PACK_MIN_BYTES:
+            tmp.unlink(missing_ok=True)
+            return
+        tmp.replace(dest)
+        nested = dest_dir / "tessdata" / dest.name
+        nested.parent.mkdir(parents=True, exist_ok=True)
+        nested.write_bytes(dest.read_bytes())
+        os.environ["TESSDATA_PREFIX"] = str(dest_dir)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _filter_ocr_lang(lang: str) -> str:
     """Drop packs that are not installed so Tesseract does not abort the page."""
     requested = [part.strip() for part in (lang or "").split("+") if part.strip()]
@@ -276,36 +316,97 @@ def _filter_ocr_lang(lang: str) -> str:
     return "+".join(kept) if kept else "eng"
 
 
-def _prepare_ocr_image(image):
-    """Grayscale and upscale small page rasters so conjuncts stay readable."""
+def _broken_indic_text(text: str) -> bool:
+    """True when combining marks were split off their consonants.
+
+    Fast OCR often emits a dotted circle or a vowel sign after a space.
+    Real textbook prose attaches those marks to a letter, so this stays false.
+    """
+    if not text:
+        return False
+    if text.count("\u25cc") >= 2:
+        return True
+    combining = 0
+    orphan = 0
+    prev = ""
+    for char in text:
+        if unicodedata.category(char) == "Mn":
+            combining += 1
+            if (not prev) or prev.isspace() or prev == "\u25cc" or unicodedata.category(prev).startswith("P"):
+                orphan += 1
+        prev = char
+    if combining >= 8 and orphan / combining >= 0.2:
+        return True
+    tokens = [
+        token for token in text.split()
+        if any(ord(char) > 127 for char in token)
+    ]
+    if len(tokens) >= 8:
+        dead_end = sum(
+            1 for token in tokens
+            if token.endswith("\u0ccd") or token.endswith("\u094d") or token.endswith("\u0bcd")
+        )
+        if dead_end / len(tokens) >= 0.35:
+            return True
+    return False
+
+
+def _prepare_ocr_image(image, lang: str = "eng"):
+    """Grayscale, contrast, and upscale so conjuncts stay readable."""
     gray = image.convert("L")
     min_side = min(gray.size)
-    if min_side >= 1800:
-        return gray
-    scale = 1800 / min_side
+    target = 2400 if lang and lang != "eng" else 1800
+    if min_side < target:
+        scale = target / min_side
+        try:
+            from PIL import Image as PILImage
+            resample = PILImage.Resampling.LANCZOS
+        except Exception:
+            resample = 1
+        gray = gray.resize(
+            (max(1, int(gray.width * scale)), max(1, int(gray.height * scale))),
+            resample,
+        )
     try:
-        from PIL import Image as PILImage
-        resample = PILImage.Resampling.LANCZOS
+        from PIL import ImageOps
+        gray = ImageOps.autocontrast(gray)
     except Exception:
-        resample = 1
-    return gray.resize(
-        (max(1, int(gray.width * scale)), max(1, int(gray.height * scale))),
-        resample,
-    )
+        pass
+    return gray
 
 
 def _ocr_image(image, lang: str, config: str) -> str:
     import pytesseract  # noqa: PLC0415
 
-    prepared = _prepare_ocr_image(image)
+    prepared = _prepare_ocr_image(image, lang)
     try:
-        return _tesseract_string(prepared, lang, config)
+        if lang == "eng":
+            return _tesseract_string(prepared, lang, config)
+        candidates = [
+            _tesseract_string(prepared, lang, "--oem 1 --psm 4"),
+            _tesseract_string(prepared, lang, "--oem 1 --psm 6"),
+        ]
+        return _prefer_ocr_candidate(candidates)
     finally:
         if prepared is not image:
             try:
                 prepared.close()
             except Exception:
                 pass
+
+
+def _prefer_ocr_candidate(texts: List[str]) -> str:
+    nonempty = [text for text in texts if (text or "").strip()]
+    if not nonempty:
+        return texts[0] if texts else ""
+    return max(nonempty, key=_ocr_quality)
+
+
+def _ocr_quality(text: str) -> tuple:
+    letters = sum(1 for char in text if char.isalpha())
+    dotted = text.count("\u25cc")
+    broken = 1 if _broken_indic_text(text) else 0
+    return (letters - dotted * 80 - broken * 200, letters)
 
 
 def _is_tesseract_failure(exc: BaseException) -> bool:
@@ -381,7 +482,13 @@ def _default_ocr_fn(pdf_path: str, lang: Optional[str] = None) -> str:
     lang = _filter_ocr_lang(
         (lang or "").strip() or os.environ.get("OCR_LANG", "").strip() or "eng"
     )
-    config = "--oem 3 --psm 6 -c preserve_interword_spaces=1"
+    for pack in lang.split("+"):
+        _ensure_accurate_pack(pack)
+    if lang != "eng":
+        dpi = max(dpi, 400)
+        config = "--oem 1 --psm 4"
+    else:
+        config = "--oem 3 --psm 6 -c preserve_interword_spaces=1"
 
     convert_kwargs = {"dpi": dpi, "thread_count": workers}
     poppler_path = _clean_env_path("POPPLER_PATH")

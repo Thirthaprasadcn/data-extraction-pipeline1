@@ -1,4 +1,6 @@
-from pipeline.pdf_images import attach_diagram_links, row_needs_diagram
+from pipeline.pdf_images import (
+    attach_diagram_links, row_needs_diagram, _is_useful_raster,
+)
 
 
 def test_diagram_hint_rows_are_detected():
@@ -34,3 +36,16 @@ def test_attach_diagram_links_does_not_reuse_the_last_image():
     assert out[0]["diagram_url"].endswith("/api/diagrams/run1/only.png")
     assert out[1]["diagram_url"] == ""
     assert "only.png" not in (out[1].get("correct_answer") or "")
+
+
+def test_blank_and_tiny_rasters_are_rejected():
+    from PIL import Image
+    blank = Image.new("RGB", (200, 200), color=(255, 255, 255))
+    tiny = Image.new("RGB", (20, 20), color=(12, 80, 200))
+    useful = Image.new("RGB", (160, 160), color=(240, 240, 240))
+    for x in range(160):
+        for y in range(160):
+            useful.putpixel((x, y), ((x * 3) % 256, (y * 5) % 256, (x + y) % 256))
+    assert not _is_useful_raster(blank)
+    assert not _is_useful_raster(tiny)
+    assert _is_useful_raster(useful)

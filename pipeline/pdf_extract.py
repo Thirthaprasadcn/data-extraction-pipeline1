@@ -16,10 +16,12 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import unicodedata
 from typing import List, Optional
 
 from pipeline.ingester import (
     Chunk,
+    _broken_indic_text,
     _default_ocr_fn,
     _derive_chunk_id,
     _extract_text_layer,
@@ -42,6 +44,7 @@ def sanitize_extracted_text(text: str) -> str:
         repaired = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
     except Exception:
         repaired = text
+    repaired = unicodedata.normalize("NFC", repaired)
     return "".join(
         "\ufffd" if 0xD800 <= ord(char) <= 0xDFFF or char == "\x00" else char
         for char in repaired
@@ -195,7 +198,48 @@ def _script_layer_is_garbled(text: str) -> bool:
         short = sum(1 for token in tokens if len(token) <= 2)
         if short / len(tokens) > 0.7:
             return True
+    if _broken_indic_text(text):
+        return True
     return False
+
+
+def _script_char_count(text: str, language: str) -> int:
+    ranges = _LANG_SCRIPT_RANGES.get((language or "").strip().lower())
+    if not ranges:
+        return 0
+    return sum(
+        1
+        for char in (text or "")
+        if any(start <= ord(char) <= end for start, end in ranges)
+    )
+
+
+def _quality_score(text: str, language: str) -> float:
+    """Higher is better OCR/transcription quality for selected medium."""
+    body = (text or "").strip()
+    if not body:
+        return -1e9
+    letters = sum(1 for char in body if char.isalpha())
+    spaces = sum(1 for char in body if char.isspace())
+    replacement = body.count("\ufffd")
+    latin = sum(1 for char in body if ("A" <= char <= "Z") or ("a" <= char <= "z"))
+    symbol_noise = sum(1 for char in body if char in "*_#@|~^")
+    target_script = _script_char_count(body, language)
+    garbled_penalty = 300 if _script_layer_is_garbled(body) else 0
+    code = (language or "").strip().lower()
+    non_en_latin_penalty = 0
+    if code and code != "en":
+        non_en_latin_penalty = latin * 1.8
+    return (
+        len(body)
+        + (letters * 0.25)
+        + (spaces * 0.5)
+        + (target_script * 1.2)
+        - (replacement * 25)
+        - (symbol_noise * 8)
+        - non_en_latin_penalty
+        - garbled_penalty
+    )
 
 
 def _usable_extracted_text(
@@ -234,29 +278,121 @@ def _usable_extracted_text(
     return True
 
 
-def extract_pdf_text(pdf_path: str, ocr_fn=None, language: str = "auto") -> str:
+def needs_visual_read(language: str, hint_text: str = "") -> bool:
+    """True when page images should be read instead of Tesseract.
+
+    Selected non-English media (and auto-detected non-Latin PDFs) need a
+    vision pass because fast OCR splits conjuncts into look-alike letters.
+    """
+    code = (language or "").strip().lower()
+    if code in LANGUAGE_TO_TESSERACT and code != "en":
+        return True
+    if code in ("", "auto"):
+        detected = _script_code_from_text(hint_text)
+        return bool(detected and detected != "en")
+    return False
+
+
+def extract_pdf_text(
+    pdf_path: str,
+    ocr_fn=None,
+    language: str = "auto",
+    transcribe_fn=None,
+) -> str:
     """Return the PDF's text, fastest path first.
 
-    Order: pypdf (fast) → pdfminer (slower, more layout-aware) → OCR (scanned).
-    Sparse header-only text layers are not accepted, so image-only pages still
-    reach OCR.
-
-    *language* selects tesseract pack(s) and, when not ``auto``, requires that
-    script to appear in the text layer before OCR is skipped.
+    Order: pypdf (fast) → pdfminer (slower, more layout-aware) → page-image
+    transcription (scanned non-English) → OCR (scanned).
+    A selected non-English medium never trusts the PDF text layer: broken
+    font encodings look like real letters and skip the page-image read.
     """
     fast, page_count = _pypdf_text_and_pages(pdf_path)
-    if (
-        _usable_extracted_text(fast, language, page_count)
-        and not _thin_scan_text_layer(pdf_path, fast)
-    ):
-        return sanitize_extracted_text(fast)
-
     text = sanitize_extracted_text(_extract_text_layer(pdf_path))
-    if (
-        _usable_extracted_text(text, language, page_count or 1)
-        and not _thin_scan_text_layer(pdf_path, text)
-    ):
-        return text
+    hint = text or fast
+    use_visual = needs_visual_read(language, hint)
+    vision_text = ""
+    # #region agent log
+    try:
+        import json as _j, time as _t
+        from pathlib import Path as _P
+        with open(_P(__file__).resolve().parent.parent / "debug-56cf54.log", "a", encoding="utf-8") as _f:
+            _f.write(_j.dumps({"sessionId":"56cf54","hypothesisId":"H2","location":"pdf_extract.py:extract_pdf_text","message":"text path decision","data":{"language":language,"use_visual":use_visual,"has_transcribe":transcribe_fn is not None,"fast_len":len(fast or ""),"layer_len":len(text or ""),"page_count":page_count},"timestamp":int(_t.time()*1000)}, ensure_ascii=False)+"\n")
+    except Exception:
+        pass
+    # #endregion
+
+    if not use_visual:
+        if (
+            _usable_extracted_text(fast, language, page_count)
+            and not _thin_scan_text_layer(pdf_path, fast)
+            and not _broken_indic_text(fast)
+        ):
+            return sanitize_extracted_text(fast)
+        if (
+            _usable_extracted_text(text, language, page_count or 1)
+            and not _thin_scan_text_layer(pdf_path, text)
+            and not _broken_indic_text(text)
+        ):
+            return text
+
+    if transcribe_fn is not None and use_visual:
+        code = (language or "").strip().lower()
+        vision_text = sanitize_extracted_text(transcribe_fn(pdf_path) or "")
+        ocr_candidate = ""
+        # For Kannada/non-English scans, always compute a script-specific OCR
+        # candidate too and keep whichever looks cleaner.
+        if code and code != "en" and vision_text.strip():
+            try:
+                ocr_candidate = _default_ocr_fn(
+                    pdf_path, lang=_tesseract_lang(language, hint),
+                ) or ""
+            except Exception:
+                ocr_candidate = ""
+            ocr_candidate = sanitize_extracted_text(ocr_candidate)
+            if ocr_candidate.strip():
+                vision_score = _quality_score(vision_text, language)
+                ocr_score = _quality_score(ocr_candidate, language)
+                if ocr_score > vision_score:
+                    return ocr_candidate
+        if vision_text.strip() and not _script_layer_is_garbled(vision_text):
+            # #region agent log
+            try:
+                import json as _j, time as _t
+                from pathlib import Path as _P
+                with open(_P(__file__).resolve().parent.parent / "debug-56cf54.log", "a", encoding="utf-8") as _f:
+                    _f.write(_j.dumps({"sessionId":"56cf54","hypothesisId":"H2","location":"pdf_extract.py:vision_ok","message":"using vision text","data":{"vision_len":len(vision_text),"preview":vision_text[:80].replace("\n"," "),"garbled":False},"timestamp":int(_t.time()*1000)}, ensure_ascii=False)+"\n")
+            except Exception:
+                pass
+            # #endregion
+            return vision_text
+        # If vision text is present but garbled, compare with script-specific OCR
+        # and keep whichever produces cleaner medium-language text.
+        if vision_text.strip():
+            if ocr_candidate.strip():
+                vision_score = _quality_score(vision_text, language)
+                ocr_score = _quality_score(ocr_candidate, language)
+                if ocr_score > vision_score:
+                    return ocr_candidate
+            # #region agent log
+            try:
+                import json as _j, time as _t
+                from pathlib import Path as _P
+                with open(_P(__file__).resolve().parent.parent / "debug-56cf54.log", "a", encoding="utf-8") as _f:
+                    _f.write(_j.dumps({"sessionId":"56cf54","hypothesisId":"H2","location":"pdf_extract.py:vision_garbled","message":"vision used though flagged","data":{"vision_len":len(vision_text),"preview":vision_text[:80].replace("\n"," "),"garbled":True},"timestamp":int(_t.time()*1000)}, ensure_ascii=False)+"\n")
+            except Exception:
+                pass
+            # #endregion
+            return vision_text
+        # #region agent log
+        try:
+            import json as _j, time as _t
+            from pathlib import Path as _P
+            with open(_P(__file__).resolve().parent.parent / "debug-56cf54.log", "a", encoding="utf-8") as _f:
+                _f.write(_j.dumps({"sessionId":"56cf54","hypothesisId":"H2","location":"pdf_extract.py:vision_empty","message":"vision empty skip ocr","data":{"vision_len":0},"timestamp":int(_t.time()*1000)}, ensure_ascii=False)+"\n")
+        except Exception:
+            pass
+        # #endregion
+        return ""
 
     if ocr_fn is not None:
         try:
@@ -266,14 +402,14 @@ def extract_pdf_text(pdf_path: str, ocr_fn=None, language: str = "auto") -> str:
     else:
         try:
             ocr_text = _default_ocr_fn(
-                pdf_path, lang=_tesseract_lang(language, text or fast),
+                pdf_path, lang=_tesseract_lang(language, hint),
             ) or ""
         except Exception:
             ocr_text = ""
     ocr_text = sanitize_extracted_text(ocr_text)
-    if ocr_text.strip():
+    if ocr_text.strip() and not _broken_indic_text(ocr_text):
         return ocr_text
-    return sanitize_extracted_text(text or fast or "")
+    return sanitize_extracted_text(vision_text or ocr_text or text or fast or "")
 
 
 import re as _re
@@ -375,6 +511,36 @@ def _looks_like_textbook(text: str) -> bool:
     )
 
 
+def detect_pdf_source_type(text: str) -> str:
+    """Classify upload as a textbook chapter or a dedicated Q&A / LBA booklet.
+
+    Textbook chapters have long theory before exercises. LBA PDFs are mostly
+    numbered questions (often with a separate Answers section) from the start.
+    """
+    text = (text or "").strip()
+    if not text:
+        return "lba"
+    if _looks_like_textbook(text):
+        return "textbook"
+    front = text[: min(4000, len(text))]
+    early_questions = len(_QUESTION_MARKER_RE.findall(front))
+    if _has_qa_structure(text):
+        return "lba"
+    if early_questions >= 2:
+        return "lba"
+    if len(text) < 10_000 and early_questions >= 1:
+        return "lba"
+    return "textbook"
+
+
+def resolve_pdf_source_type(text: str, requested: str = "auto") -> str:
+    """Apply UI choice, or auto-detect when requested is ``auto``."""
+    choice = (requested or "auto").strip().lower()
+    if choice in {"textbook", "lba"}:
+        return choice
+    return detect_pdf_source_type(text)
+
+
 def _prepare_question_and_answer_text(text: str) -> tuple[str, Optional[str]]:
     """Return (questions_text, answer_block) for both Q&A PDFs and textbooks.
 
@@ -423,8 +589,8 @@ def _sections_with_answers(
         cap = max(2000, int(max_chars * 0.45))
         if len(answer_block) > cap:
             answer_block = answer_block[:cap]
-        q_budget = max(2_500, math.ceil(len(questions_text) / max(1, desired_sections)))
-        q_max = max(1_500, min(8_000, max_chars - len(answer_block) - 200, q_budget))
+        q_budget = max(4_000, math.ceil(len(questions_text) / max(1, desired_sections)))
+        q_max = max(2_500, min(20_000, max_chars - len(answer_block) - 200, q_budget))
         suffix = (
             f"\n\n{'=' * 50}\n"
             f"ANSWERS SECTION — use ONLY to fill answer columns.\n"
@@ -440,11 +606,66 @@ def _sections_with_answers(
         ]
 
     balanced = max(2_500, math.ceil(len(questions_text) / max(1, desired_sections)))
-    windows = _window_chunks(questions_text, min(8_000, max_chars, balanced))
+    windows = _window_chunks(questions_text, min(20_000, max_chars, balanced))
     if len(windows) > 1 and len(windows[-1]) < max(200, len(questions_text) // 100):
         windows[-2] = windows[-2] + " " + windows[-1]
         windows = windows[:-1]
     return [(f"Section {i + 1}", w) for i, w in enumerate(windows)]
+
+
+def _answer_suffix(answer_block: str) -> str:
+    return (
+        f"\n\n{'=' * 50}\n"
+        f"ANSWERS SECTION — use ONLY to fill answer columns.\n"
+        f"Do NOT copy these numbered answer-key lines into question_text_en.\n"
+        f"question_text_en must be the full question stem from the chapter above.\n"
+        f"{'=' * 50}\n\n"
+        f"{answer_block}"
+    )
+
+
+def _volume_sections(
+    text: str,
+    desired_sections: int,
+    max_chars: int,
+) -> List[tuple[str, str]]:
+    """Split the full chapter for Maximum generation (theory + exercises).
+
+    Copy-only mode trims textbooks down to end exercises. Maximum mode needs
+    the whole chapter so the model can invent many grounded questions from
+    definitions, examples, and diagrams — not just the printed exercise list.
+    """
+    text = (text or "").strip()
+    if not text:
+        return []
+    answer_start = _find_answer_section_start(text)
+    answer_block: Optional[str] = None
+    body = text
+    if answer_start is not None:
+        answer_block = text[answer_start:].strip() or None
+        body = text[:answer_start].strip() or text
+    if answer_block:
+        cap = max(2000, int(max_chars * 0.35))
+        if len(answer_block) > cap:
+            answer_block = answer_block[:cap]
+        suffix = _answer_suffix(answer_block)
+        suffix_len = len(suffix)
+    else:
+        suffix = ""
+        suffix_len = 0
+    balanced = max(4_000, math.ceil(len(body) / max(1, desired_sections)))
+    window_size = max(4_000, min(20_000, max_chars - suffix_len - 200, balanced))
+    windows = _window_chunks(body, window_size)
+    if len(windows) > 1 and len(windows[-1]) < max(400, len(body) // 100):
+        windows[-2] = windows[-2] + " " + windows[-1]
+        windows = windows[:-1]
+    if len(windows) < desired_sections and len(body) > window_size * 1.5:
+        smaller = max(3_000, math.ceil(len(body) / desired_sections))
+        windows = _window_chunks(body, smaller)
+    return [
+        (f"Section {i + 1} (chapter part {i + 1})", w + suffix)
+        for i, w in enumerate(windows)
+    ]
 
 
 def split_pdf_into_sections(
@@ -453,6 +674,8 @@ def split_pdf_into_sections(
     desired_sections: int = 5,
     max_pages: int = 10,
     max_chars: int = 48_000,
+    volume_mode: bool = False,
+    source_type: str = "auto",
 ) -> List[tuple[str, str]]:
     """Return page-aware PDF sections suitable for parallel LLM requests.
 
@@ -467,7 +690,12 @@ def split_pdf_into_sections(
     model can always match questions to their answers. This prevents the
     common failure where questions land in section A and answers in section B,
     causing hallucinated or mismatched answers.
+
+    When *source_type* is ``lba``, never use *volume_mode* (full-chapter theory
+    split). LBA uploads must stay on the printed question paper + answer key.
     """
+    if source_type == "lba":
+        volume_mode = False
     pages: List[str] = []
     try:
         import pypdf
@@ -488,6 +716,11 @@ def split_pdf_into_sections(
     if pages and useful_chars >= 200:
         full_text = "\n\n".join(page for page in pages if page)
         page_count = len(pages)
+
+        if volume_mode:
+            volume = _volume_sections(full_text, desired_sections, max_chars)
+            if volume:
+                return volume
 
         tiny = page_count <= 2
         questions_text, answer_block = _prepare_question_and_answer_text(full_text)
@@ -523,6 +756,11 @@ def split_pdf_into_sections(
     if not text:
         return []
 
+    if volume_mode:
+        volume = _volume_sections(text, desired_sections, max_chars)
+        if volume:
+            return volume
+
     questions_text, answer_block = _prepare_question_and_answer_text(text)
     focused = _sections_with_answers(
         questions_text or text, answer_block, desired_sections, max_chars,
@@ -533,7 +771,7 @@ def split_pdf_into_sections(
     # Balance OCR/plain text across the available keys instead of leaving one
     # giant section on key 1. Keep the normal token-safe ceiling as an upper bound.
     balanced_chars = max(2_500, math.ceil(len(text) / max(1, desired_sections)))
-    window_size = min(8_000, max_chars, balanced_chars)
+    window_size = min(20_000, max_chars, balanced_chars)
     windows = _window_chunks(text, window_size)
     # Merge a tiny trailing fragment (< 1% of total) into the previous section
     # to avoid sending a useless 20-character chunk as its own LLM request.

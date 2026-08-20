@@ -12,6 +12,7 @@ type Cfg = {
   tsv_models?: string[];
   levels?: Level[];
   extraction_modes?: { id: string; label: string }[];
+  pdf_source_types?: { id: string; label: string }[];
   question_selections: string[];
   tsv_columns?: string[];
   /** True when the backend has APP_PASSWORD set and gates the API. */
@@ -23,6 +24,9 @@ type Cfg = {
   /** LLM provider (always "openai"). */
   llm_provider?: string;
   max_upload_mb?: number;
+  kannada_extraction_model?: string;
+  kannada_correction_model?: string;
+  gemini_configured?: boolean;
 };
 
 const LANGUAGE_LABELS: Record<string, string> = {
@@ -98,6 +102,8 @@ type TsvResult = {
   /** Non-fatal problems, each tagged with what actually went wrong. */
   warnings?: { kind: "truncated" | "missing_options" | "request_failed" | "target_shortfall" | string; message: string }[];
   tokens?: { prompt: number; completion: number; total: number };
+  diagrams?: { filename: string; url: string }[];
+  pdf_source_type?: "textbook" | "lba" | string;
 };
 
 /** One PDF in a batch run: its own editable chapter name, run status and result.
@@ -203,9 +209,9 @@ function TsvMode({ cfg }: { cfg: Cfg | null }) {
   const [subject, setSubject] = useState("English");
   const [chapter, setChapter] = useState("");
   const [selection, setSelection] = useState("All Questions");
-  const [extractMode, setExtractMode] = useState("complete");
+  const [pdfSourceType, setPdfSourceType] = useState("auto");
   const [language, setLanguage] = useState("auto");
-  const [model, setModel] = useState("gpt-4o-mini");
+  const [model, setModel] = useState("gpt-4o");
   const [password, setPassword] = useState("");
   const [maxTokens, setMaxTokens] = useState(16000);
   const [loading, setLoading] = useState(false);
@@ -309,8 +315,13 @@ function TsvMode({ cfg }: { cfg: Cfg | null }) {
   const selections = cfg?.question_selections ?? [
     "All Questions", "Only 1 Mark", "Only 2-5 Marks", "MCQs Only", "Long Answers Only",
   ];
+  const pdfSourceTypes = cfg?.pdf_source_types ?? [
+    { id: "auto", label: "Auto-detect (textbook vs LBA / Q&A booklet)" },
+    { id: "textbook", label: "Textbook chapter — generate up to ~100 questions" },
+    { id: "lba", label: "LBA / Q&A booklet — copy printed Q&A only" },
+  ];
   const tsvLanguages = cfg?.tsv_languages ?? ["auto", "en", "kn", "hi", "ta", "te", "mr", "ur", "sa", "ml", "bn", "gu", "pa", "or", "as"];
-  const models = cfg?.tsv_models ?? ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1"];
+  const models = cfg?.tsv_models ?? ["gpt-4o", "gpt-4o-mini", "gpt-4.1-mini", "gpt-4.1"];
   const activeLevel = levels.find((l) => l.id === levelId) ?? levels[0];
   const settingsLocked = batchFiles.some((f) => f.status === "running");
   const subjectChoices = activeLevel.subjects.includes(subject)
@@ -351,7 +362,8 @@ function TsvMode({ cfg }: { cfg: Cfg | null }) {
     fd.append("subject", subject);
     fd.append("chapter_name", chapterName);
     fd.append("question_selection", selection);
-    fd.append("mode", extractMode);
+    fd.append("pdf_source_type", pdfSourceType);
+    fd.append("mode", "complete");
     fd.append("language", language);
     fd.append("model", model);
     fd.append("max_tokens", String(maxTokens));
@@ -591,28 +603,56 @@ function TsvMode({ cfg }: { cfg: Cfg | null }) {
             </Field>
           </div>
           <Field label="Textbook medium">
-            <select className="input" value={language} onChange={(e) => setLanguage(e.target.value)} disabled={settingsLocked}>
+            <select
+              className="input"
+              value={language}
+              onChange={(e) => {
+                const next = e.target.value;
+                setLanguage(next);
+                if (next === "kn") {
+                  setModel(cfg?.kannada_extraction_model ?? "gemini-2.5-flash");
+                } else if (next === "en") {
+                  setModel("gpt-4o");
+                }
+              }}
+              disabled={settingsLocked}
+            >
               {tsvLanguages.map((l) => <option key={l} value={l}>{LANGUAGE_LABELS[l] ?? l}</option>)}
             </select>
-            <p className="mt-1 text-xs text-muted">Kannada-medium PDFs extract in Kannada only. English-medium PDFs extract in English only. Do not leave this on Auto if you know the medium.</p>
+            <p className="mt-1 text-xs text-muted">Kannada medium uses <code>gemini-2.5-flash</code> to read and extract questions, then <code>gpt-4o</code> to correct Kannada wording. English medium stays on the current GPT-4o pipeline.</p>
           </Field>
 
           {uploadMode === "single" && (
             <Field label="Chapter name"><input className="input" placeholder="e.g. Company Accounts" value={chapter} onChange={(e) => setChapter(e.target.value)} /></Field>
           )}
+          <Field label="PDF type">
+            <select className="input" value={pdfSourceType} onChange={(e) => setPdfSourceType(e.target.value)} disabled={settingsLocked}>
+              {pdfSourceTypes.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
+            </select>
+            <p className="mt-1 text-xs text-muted">
+              Choose <strong>LBA / Q&amp;A booklet</strong> for a separate questions-and-answers PDF (copies only printed Q&amp;A).
+              Choose <strong>Textbook chapter</strong> for a lesson PDF (generates up to ~100 grounded questions).
+              Auto-detect picks based on the file layout.
+            </p>
+          </Field>
           <Field label="Question selection">
             <select className="input" value={selection} onChange={(e) => setSelection(e.target.value)}>
               {selections.map((s) => <option key={s} value={s}>{s}</option>)}
             </select>
           </Field>
           <Field label="Extraction mode">
-            <select className="input" value={extractMode} onChange={(e) => setExtractMode(e.target.value)}>
-              {(cfg?.extraction_modes ?? [
-                { id: "complete", label: "Maximum — parallel page sections (recommended)" },
-                { id: "fast", label: "Fast — parallel by mark (single chapter)" },
-              ]).map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+            <select className="input" value="complete" disabled>
+              <option value="complete">
+                {pdfSourceType === "lba"
+                  ? "LBA copy — printed questions & answers only"
+                  : "Maximum — keep generating until about 100 questions"}
+              </option>
             </select>
-            <p className="mt-1 text-xs text-muted"><strong>Maximum</strong> splits the PDF into page sections, uses every configured API key, then merges and removes duplicates. <strong>Fast</strong> may return fewer questions.</p>
+            <p className="mt-1 text-xs text-muted">
+              {pdfSourceType === "lba"
+                ? "Copies every printed question and answer from the Q&A PDF into all 17 TSV columns (easy_explanation and memory_tip are generated from the printed answer). Does not invent extra questions."
+                : <>Copies printed Q&amp;A, splits the full chapter into parts, then keeps generating grounded questions until about <strong>100</strong>. Long explanations are filled after the list is built. Expect several minutes.</>}
+            </p>
           </Field>
           <hr className="border-border" />
           <Field label="Model">
@@ -620,11 +660,12 @@ function TsvMode({ cfg }: { cfg: Cfg | null }) {
             <datalist id="model-presets">
               {models.map((m) => <option key={m} value={m} />)}
             </datalist>
-            <p className="mt-1 text-xs text-muted"><code>gpt-4o-mini</code> is fastest &amp; cheapest; <code>gpt-4o</code> for higher quality.</p>
+            <p className="mt-1 text-xs text-muted">Kannada medium defaults to <code>gemini-2.5-flash</code>. English medium defaults to <code>gpt-4o</code>. Wording correction for Kannada always uses GPT-4o.</p>
           </Field>
           <Field label={`Max output tokens: ${maxTokens}`}>
-            <input type="range" min={4000} max={32000} step={2000} value={maxTokens}
+            <input type="range" min={4000} max={16000} step={2000} value={maxTokens}
               onChange={(e) => setMaxTokens(Number(e.target.value))} className="w-full" />
+            <p className="mt-1 text-xs text-muted">gpt-4o allows at most 16,384 output tokens. More questions come from extra requests, not a larger cap.</p>
           </Field>
           {cfg?.auth_required && (
             <Field label="Access password">
@@ -636,12 +677,18 @@ function TsvMode({ cfg }: { cfg: Cfg | null }) {
           {cfg && !cfg.server_key_configured && (
             <p className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300">
               The server has no API key configured, so extraction will
-              fail. Set <code>OPENAI_API_KEY</code> or <code>AZURE_OPENAI_API_KEY</code> in the backend .env file.
+              fail. Set <code>OPENAI_API_KEY</code>, <code>AZURE_OPENAI_API_KEY</code>, or <code>GEMINI_API_KEY</code> in the backend .env file.
             </p>
           )}
-          {cfg && cfg.llm_provider === "azure" && (
-            <p className="rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300">
+          {cfg && cfg.llm_provider === "azure" && language !== "kn" && (
+              <p className="rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300">
               Using Azure OpenAI as the extraction provider.
+            </p>
+          )}
+          {language === "kn" && (
+            <p className="rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300">
+              Kannada medium: Gemini 2.5 Flash extracts questions. GPT-4o corrects Kannada wording.
+              {cfg && cfg.gemini_configured === false ? " Set GEMINI_API_KEY in the backend .env before extracting." : ""}
             </p>
           )}
           {cfg && (cfg.server_key_count ?? 0) > 1 && (
@@ -661,7 +708,7 @@ function TsvMode({ cfg }: { cfg: Cfg | null }) {
             <div className="flex flex-wrap items-center gap-3">
               <button onClick={run} disabled={loading || !file}
                 className="rounded-lg bg-brand px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50">
-                {loading ? "Extracting… (this can take a minute)" : "🔎 Extract to TSV"}
+                {loading ? "Extracting… (this can take several minutes)" : "🔎 Extract to TSV"}
               </button>
               {result && (
                 <>
@@ -724,7 +771,7 @@ function TsvMode({ cfg }: { cfg: Cfg | null }) {
                   tip: "Part of this chapter is missing from the output — re-run the chapter, or a smaller portion of it.",
                 },
                 target_shortfall: {
-                  title: () => "The PDF contained fewer than the 70-question target",
+                  title: () => "The PDF contained fewer than the 150-question target",
                   tip: "Retry with a higher-output model or token limit if some page sections did not complete their quota.",
                 },
               };
@@ -745,6 +792,11 @@ function TsvMode({ cfg }: { cfg: Cfg | null }) {
             <div className="flex items-center justify-between">
               <p className="text-sm">
                 <strong>{result.count}</strong> questions extracted
+                {result.pdf_source_type && (
+                  <span className="ml-2 text-muted">
+                    ({result.pdf_source_type === "lba" ? "LBA / Q&A copy" : "Textbook maximum"})
+                  </span>
+                )}
                 {typeof result.chapters === "number" && result.chapters > 0 && (
                   <span className="text-muted">
                     {" "}from {result.chapters} {result.chapters === 1 ? "chapter" : "chapters"}
@@ -764,7 +816,26 @@ function TsvMode({ cfg }: { cfg: Cfg | null }) {
             </div>
 
             {view === "table" ? (
-              <TsvTable columns={result.columns} rows={result.rows} />
+              <>
+                {result.diagrams && result.diagrams.length > 0 ? (
+                  <div className="mb-4 rounded-xl border border-border bg-card p-4">
+                    <p className="mb-2 text-xs font-semibold uppercase text-muted">Figures from this PDF</p>
+                    <div className="flex flex-wrap gap-3">
+                      {result.diagrams.map((img) => (
+                        <a key={img.filename} href={img.url} target="_blank" rel="noreferrer" className="block">
+                          <img
+                            src={img.url}
+                            alt={img.filename}
+                            className="max-h-40 max-w-[12rem] rounded border border-border bg-white object-contain"
+                          />
+                          <span className="mt-1 block max-w-[12rem] truncate text-[11px] text-muted">{img.filename}</span>
+                        </a>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+                <TsvTable columns={result.columns} rows={result.rows} />
+              </>
             ) : (
               <pre className="table-scroll max-h-[70vh] overflow-auto rounded-xl border border-border bg-card p-4 text-xs">{result.tsv}</pre>
             )}
@@ -772,7 +843,7 @@ function TsvMode({ cfg }: { cfg: Cfg | null }) {
         )}
 
         {uploadMode === "single" && !result && !loading && (
-          <p className="text-sm text-muted">Upload a questions-and-answers PDF or a textbook chapter (end-of-chapter exercises and answer keys are both extracted). Set <strong>Textbook medium</strong> to Kannada or English so the extract stays in that language. Fill the chapter details, then click <strong>Extract to TSV</strong>.</p>
+          <p className="text-sm text-muted">Upload a <strong>textbook chapter</strong> or a separate <strong>LBA / Q&amp;A booklet</strong>. Set <strong>PDF type</strong> so the extractor knows whether to generate from the full chapter or copy only the printed question paper. Set <strong>Textbook medium</strong> to Kannada or English.</p>
         )}
       </main>
       </div>

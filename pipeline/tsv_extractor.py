@@ -171,13 +171,21 @@ def _strip_code_fence(text: str) -> str:
 
 
 _SYSTEM = (
-    "You extract ALL educational content into STRICT TSV. "
-    "Output EVERY question found in the PDF — never stop early, never output just a sample. "
+    "You convert educational PDF content into STRICT TSV. "
+    "Output EVERY required row — never stop early, never output just a sample. "
+    "When the user asks for generation, add extra grounded questions after the "
+    "printed ones. Otherwise copy only printed questions. "
     "Header row first, then ALL data rows. No commentary. "
-    "Extract only the selected textbook medium. Never translate. "
+    "Extract only the selected textbook medium. Never translate printed stems. "
     "Never mix English-medium rows with another-medium rows. "
     "The column name question_text_en is only a field id — put the printed "
-    "script of the selected medium in it."
+    "script of the selected medium in it. "
+    "easy_explanation and memory_tip MUST be written in that same script "
+    "(English medium → English enrichment; any other LANGUAGE code → that script). "
+    "Never write English paragraphs for a non-English question. "
+    "options is A/B/C/D JSON, correct_answer is the letter or short printed "
+    "answer, easy_explanation is Steps A-E, memory_tip is Parts 1-5. "
+    "Never put Step A text in correct_answer or Parts 1-5 in easy_explanation."
 )
 
 _SCRIPT_RANGES = {
@@ -213,6 +221,11 @@ def _script_counts(text: str) -> dict:
 def detect_present_scripts(text: str, min_chars: int = 12) -> set:
     """Return every script that appears often enough in *text*."""
     return {code for code, amount in _script_counts(text).items() if amount >= min_chars}
+
+
+def is_kannada_medium(language: str) -> bool:
+    """True when the UI textbook medium is Kannada."""
+    return (language or "").strip().lower() in {"kn", "ka", "kannada"}
 
 
 def detect_source_language(text: str) -> str:
@@ -323,6 +336,8 @@ def _is_answer_key_stub(question: str) -> bool:
         return True
     if _INDIC_LETTER_RE.search(stripped):
         return bool(_INDIC_ANSWER_STUB_RE.match(stripped))
+    if stripped.count("_") >= 3:
+        return False
     if _ANSWER_KEY_BODY_RE.match(stripped) and len(stripped) <= 80:
         return True
     if _QUESTION_NUMBER_PREFIX_RE.match(text) and len(stripped) < 18:
@@ -352,6 +367,29 @@ def filter_answer_key_stub_rows(tsv_text: str) -> tuple[str, int]:
     csv.writer(buf, delimiter="\t", quotechar='"', lineterminator="\n").writerows(kept)
     return buf.getvalue().rstrip("\n"), rejected
 
+
+def filter_garbled_question_rows(tsv_text: str) -> tuple[str, int]:
+    """Drop rows whose question stem is jammed look-alike letters."""
+    rows = parse_tsv(tsv_text)
+    if not rows:
+        return tsv_text, 0
+    header = [cell.strip().lower() for cell in rows[0]]
+    if "question_text_en" not in header:
+        return tsv_text, 0
+    question_at = header.index("question_text_en")
+    kept = [rows[0]]
+    rejected = 0
+    for row in rows[1:]:
+        question = row[question_at] if len(row) > question_at else ""
+        if _looks_garbled_stem(question):
+            rejected += 1
+        else:
+            kept.append(row)
+    buf = io.StringIO()
+    csv.writer(buf, delimiter="\t", quotechar='"', lineterminator="\n").writerows(kept)
+    return buf.getvalue().rstrip("\n"), rejected
+
+
 # Mark bands each selection fans out to. Selections not listed here (or with a
 # single band) run as one request, exactly like the original serial path.
 _BAND_PLAN = {
@@ -362,22 +400,49 @@ _BAND_PLAN = {
 
 
 _ANSWER_REQUIRED_DIRECTIVE = (
-    "ANSWER RULE (mandatory): copy every answer WORD-FOR-WORD from the printed "
-    "ANSWERS / answer key. That may be a Q&A PDF, the end of a chapter, or the "
-    "end of the textbook. Never invent or paraphrase. "
+    "THIS PDF ONLY (mandatory): extract every question and its printed answer "
+    "from the content above. Copy the FULL printed stem — never a truncated "
+    "fragment such as '13. ______ xx'. If this PDF has 40 questions, output "
+    "40 rows. Do not invent extra questions unless generation mode is on. "
+    "Copy every answer WORD-FOR-WORD from the printed ANSWERS / answer key in "
+    "this same PDF (Q&A booklet, next to the question, end of chapter, or end "
+    "of textbook). Never invent or paraphrase answers. "
+    "Never put Easy/Medium/Hard (or a one-word difficulty label) in "
+    "correct_answer. "
     "Also extract EVERY question from end-of-chapter Exercises, not only from a "
     "dedicated LBA booklet. Extract only the selected LANGUAGE medium; never "
     "translate and never mix the other medium into this TSV. "
     "question_text_en must be the FULL printed question stem — never only the "
     "question number, and never the answer-key line (for example '19. False' "
     "or '20. a) (-2)'). Those lines belong in the answer columns. "
-    "1-mark: options JSON and correct_answer A/B/C/D. "
-    "2-5 mark: leave options and correct_answer empty; put "
-    '{\"A\":\"<exact printed answer>\",\"B\":\"<another chapter answer>\"} '
-    "in two_to_five_options and A or B in two_to_five_correct_answer. "
-    "easy_explanation MUST be 800-2000 characters using Steps A-E. "
-    "memory_tip MUST be 500-1200 characters using Parts 1-5. "
+    "1-mark with printed choices: copy EVERY option into options JSON and put "
+    "A/B/C/D in correct_answer. "
+    "1-mark fill-in-the-blank / true-false without printed choices: leave "
+    "options empty; put the exact printed answer text in correct_answer. "
+    "2-5 mark: leave options empty; put the exact printed answer text in both "
+    "correct_answer and two_to_five_correct_answer. Do not invent a second option. "
+    "easy_explanation MUST be 800-2000 characters using Steps A-E, written in "
+    "the selected LANGUAGE script (never English prose when LANGUAGE is not en). "
+    "memory_tip MUST be 500-1200 characters using Parts 1-5, in that same script. "
     "Never skip long answers or essays."
+)
+
+_LBA_SEVENTEEN_COLUMN_DIRECTIVE = (
+    "LBA / Q&A BOOKLET — COPY ONLY. Extract ONLY questions and answers printed "
+    "in this PDF. If the PDF has N numbered questions, output exactly N data "
+    "rows (plus the header). Never invent questions. Never invent answers. "
+    "Never pad to a quota. Never synthesize A/B/C/D options that were not "
+    "printed — leave options empty for short-answer rows without printed choices.\n\n"
+    "Every data row MUST contain exactly 17 tab-separated columns in this order: "
+    "board_id, grade, subject, topic, unit, question_type, question_from, marks, "
+    "difficulty, cognitive_level, question_text_en, options, correct_answer, "
+    "easy_explanation, memory_tip, two_to_five_options, two_to_five_correct_answer. "
+    "Count exactly 16 TAB characters per row. Empty fields still need their tabs.\n\n"
+    "Set question_from to LBA on every row. Copy printed stems into "
+    "question_text_en and printed answers into correct_answer (and "
+    "two_to_five_correct_answer for 2-5 mark rows). easy_explanation and "
+    "memory_tip are the only generated fields — write them from the printed "
+    "correct_answer using Steps A-E and Parts 1-5."
 )
 
 
@@ -398,6 +463,16 @@ def _band_directive(band: str) -> str:
 # makes repeat runs of the same chapter reproducible.
 _TEMPERATURE = 0.0
 _SEED = 20240101
+# gpt-4o / gpt-4o-mini completion cap. Sending more than this is a 400.
+_MAX_COMPLETION_TOKENS = 16384
+
+
+def _capped_completion_tokens(requested: int) -> int:
+    try:
+        value = int(requested)
+    except (TypeError, ValueError):
+        value = _MAX_COMPLETION_TOKENS
+    return max(1024, min(value, _MAX_COMPLETION_TOKENS))
 
 
 class CallResult(NamedTuple):
@@ -417,10 +492,10 @@ class CallResult(NamedTuple):
 
 # How many follow-up requests a single section may make after a short or
 # truncated response. One response typically carries ~10-15 enriched rows, so
-# 6 continuations give a dense section enough runway to reach the 70-80
-# question target. The loop stops earlier as soon as a follow-up adds no new
-# questions.
-MAX_CONTINUATIONS = 6
+# 6 continuations give a dense section enough runway to finish the questions
+# that are actually printed there. The loop stops earlier as soon as a
+# follow-up adds no new questions.
+MAX_CONTINUATIONS = 12
 
 
 def _continuation_directive(already_captured: List[str]) -> str:
@@ -452,10 +527,13 @@ def _more_questions_directive(already_captured: List[str]) -> str:
     return (
         "MORE QUESTIONS REQUIRED.\n\n"
         f"You returned only {len(already_captured)} questions and stopped early. "
-        "A chapter typically has 20-80 questions. Extract EVERY remaining "
-        "printed question from the PDF content that is not in this list. "
-        "Do NOT invent questions. Do NOT repeat any question listed below. "
+        "Extract EVERY remaining printed question from THIS PDF that is not in "
+        "this list. Output the FULL printed stem for each one, including "
+        "fill-in-the-blank sentences. Copy printed options and printed answers. "
+        "Do NOT invent questions unless this request is in generation mode. "
+        "Do NOT repeat any question listed below. "
         "Do NOT copy answer-key lines into question_text_en. "
+        "If a listed stem is truncated, replace it with the full printed question. "
         "If none remain, output only the header row.\n\n"
         f"{listed}"
     )
@@ -475,6 +553,70 @@ def _question_texts(tsv_text: str) -> List[str]:
     except ValueError:
         return []
     return [r[position].strip() for r in body if len(r) > position and r[position].strip()]
+
+
+def _count_printed_question_numbers(text: str) -> int:
+    """How many numbered questions appear in this PDF section."""
+    found = [
+        int(number)
+        for number in re.findall(
+            r"(?m)^\s*(?:Q(?:uestion)?\.?\s*)?(\d{1,3})\s*[.)\]]",
+            text or "",
+        )
+        if 1 <= int(number) <= 120
+    ]
+    if not found:
+        return 0
+    unique = sorted(set(found))
+    if unique[0] == 1:
+        return max(unique)
+    return len(unique)
+
+
+def _looks_garbled_stem(question: str) -> bool:
+    """True when the stem is jammed look-alike letters, not real words.
+
+    Relaxed for Indic scripts: Kannada/Devanagari conjuncts naturally have
+    adjacent non-ASCII characters with few spaces, so we only flag stems
+    that are extremely short AND have zero spaces.
+    """
+    body = _QUESTION_NUMBER_PREFIX_RE.sub("", question or "").strip()
+    if not body:
+        return True
+    letters = [char for char in body if char.isalpha()]
+    non_latin = [char for char in letters if ord(char) > 127]
+    if len(non_latin) < 8:
+        return False
+    spaces = sum(1 for char in body if char.isspace())
+    # Only flag truly jammed strings: no spaces AND very short
+    if spaces == 0 and len(non_latin) >= 15:
+        return True
+    return False
+
+
+def _looks_truncated_stem(question: str) -> bool:
+    """True when the model copied a fragment instead of the printed stem."""
+    body = _QUESTION_NUMBER_PREFIX_RE.sub("", question or "").strip()
+    if not body:
+        return True
+    letters = sum(1 for char in body if char.isalpha())
+    if letters < 10 and body.count("_") >= 2:
+        return True
+    return _looks_garbled_stem(question)
+
+
+def _section_question_floor(text: str, configured_min: int = 0, copy_only: bool = False) -> int:
+    """Keep asking until this section's printed questions are actually extracted."""
+    counted = _count_printed_question_numbers(text)
+    if copy_only:
+        return max(configured_min, counted)
+    dense = 0
+    length = len((text or "").strip())
+    if length >= 2_500:
+        dense = min(40, max(12, length // 400))
+    elif length >= 800:
+        dense = 8
+    return max(configured_min, counted, dense)
 
 
 def _drop_last_row(tsv_text: str) -> str:
@@ -518,6 +660,7 @@ def _stream_call(
     import openai  # lazy import
     from pipeline.pdf_extract import sanitize_extracted_text
 
+    max_tokens = _capped_completion_tokens(max_tokens)
     user_prompt = sanitize_extracted_text(user_prompt)
 
     finish_reason: Optional[str] = None
@@ -533,17 +676,23 @@ def _stream_call(
         "seed": _SEED,
         "stream_options": {"include_usage": True},
     }
+    # Gemini's OpenAI-compatible endpoint rejects seed / stream_options.
+    if "gemini" in (model or "").lower():
+        request.pop("seed", None)
+        request.pop("stream_options", None)
     prompt_tokens = completion_tokens = 0
 
     try:
         parts: List[str] = []
         try:
             stream = client.chat.completions.create(**request)
-        except openai.BadRequestError:
-            # Some newer models reject temperature/seed. Fall back.
+        except openai.BadRequestError as exc:
+            # Some newer models reject temperature/seed. gpt-4o also rejects
+            # max_completion_tokens above 16384.
             request.pop("temperature", None)
             request.pop("seed", None)
             request.pop("stream_options", None)
+            request["max_completion_tokens"] = _MAX_COMPLETION_TOKENS
             stream = client.chat.completions.create(**request)
 
         for chunk in stream:
@@ -786,6 +935,22 @@ def _validate_and_fix_row(row: List[str]) -> Optional[List[str]]:
 
     idx = {name: i for i, name in enumerate(TSV_COLUMNS)}
     row = list(row)  # make a mutable copy
+    for field in (
+        "question_text_en",
+        "options",
+        "correct_answer",
+        "easy_explanation",
+        "memory_tip",
+        "two_to_five_options",
+        "two_to_five_correct_answer",
+    ):
+        pos = idx.get(field)
+        if pos is not None and pos < len(row):
+            value = str(row[pos] or "")
+            value = value.replace("\ufffd", "").replace("�", "")
+            value = "".join(char for char in value if char == "\n" or char == "\t" or ord(char) >= 32)
+            value = re.sub(r"[ \t]{2,}", " ", value).strip()
+            row[pos] = value
 
     question = row[idx["question_text_en"]].strip()
     if not question or _is_answer_key_stub(question):
@@ -805,6 +970,20 @@ def _validate_and_fix_row(row: List[str]) -> Optional[List[str]]:
     if marks in _VALID_MARKS:
         expected_type = {"1": "MCQ", "2": "SA", "3": "LA", "4": "VLA", "5": "Essay"}[marks]
         row[idx["question_type"]] = expected_type
+
+    ca = row[idx["correct_answer"]].strip()
+    options = row[idx["options"]].strip()
+    ttf_options = row[idx["two_to_five_options"]].strip()
+    if (
+        marks == "1"
+        and _LETTER_ONLY_ANSWER.match(ca)
+        and not options
+        and not ttf_options
+        and _looks_like_descriptive_stem(question)
+    ):
+        marks = "2"
+        row[idx["marks"]] = "2"
+        row[idx["question_type"]] = "SA"
 
     # Fix difficulty capitalization (only fix case variants, don't override unknown)
     diff = row[idx["difficulty"]].strip()
@@ -826,6 +1005,7 @@ def _validate_and_fix_row(row: List[str]) -> Optional[List[str]]:
     if not qfrom or qfrom.lower() in ("lba", ""):
         row[idx["question_from"]] = "LBA"
 
+    _realign_misplaced_qa_fields(row, idx)
     _place_answer_columns(row, idx, marks)
     return row
 
@@ -889,6 +1069,97 @@ def _format_options(value: str) -> str:
     return rendered or ""
 
 
+def _wrong_option_variants(correct: str) -> List[str]:
+    text = re.sub(r"\s+", " ", (correct or "").strip())
+    variants: List[str] = ["None of the above", "All of the above"]
+    if "," in text:
+        parts = [p.strip(" .") for p in text.split(",") if p.strip(" .")]
+        if len(parts) >= 2:
+            variants.append(parts[0])
+            variants.append(", ".join(parts[:2]))
+    elif text:
+        variants.append(f"Not {text[:160]}")
+        variants.append("This is not the complete answer for this question.")
+    out: List[str] = []
+    seen = {text.casefold()}
+    for item in variants:
+        key = item.casefold()
+        if item and key not in seen:
+            seen.add(key)
+            out.append(item)
+        if len(out) >= 3:
+            break
+    extra = 1
+    while len(out) < 3:
+        filler = f"None of these is the complete printed answer ({extra})."
+        if filler.casefold() not in seen:
+            out.append(filler)
+            seen.add(filler.casefold())
+        extra += 1
+    return out[:3]
+
+
+def _synthesize_four_options(question: str, answer: str) -> str:
+    """Build A-D JSON so the options column is never empty."""
+    correct = re.sub(r"\s+", " ", (answer or "").strip())
+    if not correct or _LETTER_ONLY_ANSWER.match(correct) or correct.lower() in _EMPTY_PLACEHOLDERS:
+        correct = "The statement that matches the printed answer in this chapter."
+    letters = ["A", "B", "C", "D"]
+    values = _wrong_option_variants(correct)
+    idx = hashlib.sha256((question or correct).encode("utf-8")).digest()[0] % 4
+    values.insert(idx, correct)
+    values = values[:4]
+    while len(values) < 4:
+        values.append("None of the above")
+    return json.dumps({letters[i]: values[i] for i in range(4)}, ensure_ascii=False)
+
+
+def _ensure_options_for_all_rows(tsv_text: str, *, synthesize_missing: bool = True) -> str:
+    """Guarantee every question has visible A/B/C/D choices when allowed."""
+    rows = parse_tsv(tsv_text)
+    if not rows:
+        return tsv_text
+    header = [c.strip() for c in rows[0]]
+    has_header = bool(header) and header[0].lower() == "board_id"
+    cols = header if has_header else list(TSV_COLUMNS)
+    body = rows[1:] if has_header else rows
+    idx = {c.strip().lower(): i for i, c in enumerate(cols)}
+    if "options" not in idx or "question_text_en" not in idx:
+        return tsv_text
+    width = len(cols)
+    out: List[List[str]] = [list(cols)]
+    for row in body:
+        padded = (list(row) + [""] * width)[:width]
+        options = _cell(padded, idx, "options")
+        ttf_options = _cell(padded, idx, "two_to_five_options")
+        if not options and ttf_options:
+            padded[idx["options"]] = padded[idx["two_to_five_options"]]
+            options = ttf_options
+        elif options and "two_to_five_options" in idx and not ttf_options:
+            marks_val = _cell(padded, idx, "marks")
+            match = re.search(r"[1-5]", marks_val)
+            if match and match.group(0) != "1":
+                padded[idx["two_to_five_options"]] = padded[idx["options"]]
+        if not _cell(padded, idx, "options"):
+            if not synthesize_missing:
+                out.append(padded)
+                continue
+            question = _cell(padded, idx, "question_text_en")
+            answer = _cell(padded, idx, "correct_answer") or _cell(
+                padded, idx, "two_to_five_correct_answer"
+            )
+            synthesized = _synthesize_four_options(question, answer)
+            padded[idx["options"]] = synthesized
+            marks_val = _cell(padded, idx, "marks")
+            match = re.search(r"[1-5]", marks_val)
+            if match and match.group(0) != "1" and "two_to_five_options" in idx:
+                padded[idx["two_to_five_options"]] = synthesized
+        out.append(padded)
+    buf = io.StringIO()
+    csv.writer(buf, delimiter="\t", quotechar='"', lineterminator="\n").writerows(out)
+    return buf.getvalue().rstrip("\n")
+
+
 _ANSWER_COLUMN_PAIRS = (
     ("options", "correct_answer"),
     ("two_to_five_options", "two_to_five_correct_answer"),
@@ -896,6 +1167,30 @@ _ANSWER_COLUMN_PAIRS = (
 
 _TYPE_BY_MARK = {"1": "MCQ", "2": "SA", "3": "LA", "4": "VLA", "5": "Essay"}
 _LETTER_ONLY_ANSWER = re.compile(r"^[A-Da-d]$")
+_DESCRIPTIVE_STEM_RE = re.compile(
+    r"^(?:"
+    # Math / Science
+    r"find|prove|show\s+that|evaluate|calculate|derive|solve|determine|integrate|"
+    r"differentiate|verify|construct|draw|sketch|plot|measure|"
+    r"area\s+(?:of|lying)|the\s+area\s+|"
+    # General / all subjects
+    r"explain|describe|discuss|state|define|list|mention|name\s+(?:the|any|two|three|four|five)|"
+    r"write|give|classify|compare|contrast|distinguish|differentiate\s+between|"
+    r"what\s+(?:is|are|do|does|did|was|were|happens|happened)|"
+    r"why\s+(?:is|are|do|does|did|was|were)|"
+    r"how\s+(?:is|are|do|does|did|was|were|can|could|would|will|many|much)|"
+    r"who\s+(?:is|are|was|were)|when\s+(?:is|are|was|were|did)|"
+    r"where\s+(?:is|are|was|were|did)|"
+    r"enumerate|elaborate|illustrate|justify|analyse|analyze|assess|"
+    r"comment|examine|outline|summarise|summarize|trace|account\s+for|"
+    r"bring\s+out|point\s+out|"
+    # Kannada / Hindi imperative stems
+    r"ವಿವರಿಸಿ|ವ್ಯಾಖ್ಯಾನಿಸಿ|ಪಟ್ಟಿ\s*ಮಾಡಿ|ಬರೆಯಿರಿ|ಹೆಸರಿಸಿ|ವಿವರಿಸು|"
+    r"ವರ್ಣಿಸಿ|ಚರ್ಚಿಸಿ|ಸಾಬೀತು|ಕಂಡುಹಿಡಿಯಿರಿ|"
+    r"समझाइए|वर्णन\s*कीजिए|लिखिए|बताइए|सिद्ध\s*कीजिए"
+    r")",
+    re.IGNORECASE,
+)
 
 
 def _cell(row: List[str], idx: dict, name: str) -> str:
@@ -903,6 +1198,95 @@ def _cell(row: List[str], idx: dict, name: str) -> str:
     if pos is None or pos >= len(row):
         return ""
     return (row[pos] or "").strip()
+
+
+def _looks_like_step_explanation(text: str) -> bool:
+    t = text or ""
+    return bool(re.search(r"Step\s*A\s*:", t, re.I)) or (
+        "ಹಂತ" in t and len(t.strip()) >= 200
+    )
+
+
+def _looks_like_memory_tip_text(text: str) -> bool:
+    t = text or ""
+    return bool(re.search(r"Part\s*1\s*:", t, re.I)) or (
+        "ಭಾಗ" in t and ("mnemonic" in t.lower() or len(t.strip()) >= 120)
+    )
+
+
+def _looks_like_options_payload(text: str) -> bool:
+    t = (text or "").strip()
+    if len(t) < 8:
+        return False
+    if t.startswith("{") and ("\"A\"" in t or "'A'" in t or "A)" in t):
+        return True
+    return bool(re.match(r"^[A-D]\)\s+", t) and " | " in t)
+
+
+def _is_enrichment_text(text: str) -> bool:
+    return _looks_like_step_explanation(text) or _looks_like_memory_tip_text(text)
+
+
+def _realign_misplaced_qa_fields(row: List[str], idx: dict) -> None:
+    """Undo the common one-column left shift of options/answer/explanation/tip."""
+    if "options" not in idx or "correct_answer" not in idx:
+        return
+    if "easy_explanation" not in idx or "memory_tip" not in idx:
+        return
+
+    opts = _cell(row, idx, "options")
+    ca = _cell(row, idx, "correct_answer")
+    expl = _cell(row, idx, "easy_explanation")
+    tip = _cell(row, idx, "memory_tip")
+    ttf_ca = _cell(row, idx, "two_to_five_correct_answer")
+
+    letter_in_options = bool(_LETTER_ONLY_ANSWER.match(opts))
+    expl_in_answer = _looks_like_step_explanation(ca)
+    tip_in_explanation = _looks_like_memory_tip_text(expl) and not _looks_like_step_explanation(expl)
+
+    if letter_in_options and expl_in_answer and (tip_in_explanation or (expl and not tip)):
+        row[idx["memory_tip"]] = expl if expl else tip
+        row[idx["easy_explanation"]] = ca
+        row[idx["correct_answer"]] = opts.upper()
+        row[idx["options"]] = ""
+        return
+
+    if expl_in_answer and tip_in_explanation:
+        row[idx["memory_tip"]] = expl
+        row[idx["easy_explanation"]] = ca
+        if letter_in_options:
+            row[idx["correct_answer"]] = opts.upper()
+            row[idx["options"]] = ""
+        elif _LETTER_ONLY_ANSWER.match(ttf_ca):
+            row[idx["correct_answer"]] = ttf_ca.upper()
+        elif _is_enrichment_text(ca):
+            row[idx["correct_answer"]] = ttf_ca if ttf_ca and not _is_enrichment_text(ttf_ca) else ""
+        return
+
+    if _looks_like_memory_tip_text(expl) and _looks_like_step_explanation(tip):
+        row[idx["easy_explanation"]], row[idx["memory_tip"]] = tip, expl
+        return
+
+    if tip_in_explanation and not tip:
+        row[idx["memory_tip"]] = expl
+        row[idx["easy_explanation"]] = ca if expl_in_answer else ""
+        if expl_in_answer:
+            if letter_in_options:
+                row[idx["correct_answer"]] = opts.upper()
+                row[idx["options"]] = ""
+            elif not _looks_like_options_payload(opts):
+                row[idx["correct_answer"]] = ttf_ca if ttf_ca and not _is_enrichment_text(ttf_ca) else ""
+        return
+
+    if letter_in_options and not _looks_like_options_payload(opts) and not _LETTER_ONLY_ANSWER.match(ca):
+        if _is_enrichment_text(ca) or _is_blank_answer(ca):
+            if _is_enrichment_text(ca) and not _looks_like_step_explanation(expl):
+                if _looks_like_memory_tip_text(expl) and not tip:
+                    row[idx["memory_tip"]] = expl
+                if _looks_like_step_explanation(ca):
+                    row[idx["easy_explanation"]] = ca
+            row[idx["correct_answer"]] = opts.upper()
+            row[idx["options"]] = ""
 
 
 def _is_blank_answer(value: str) -> bool:
@@ -922,16 +1306,20 @@ def _place_answer_columns(row: List[str], idx: dict, marks: str) -> None:
     ttf = _cell(row, idx, "two_to_five_correct_answer")
     options = _cell(row, idx, "options")
     ttf_options = _cell(row, idx, "two_to_five_options")
+    if _is_enrichment_text(ca):
+        ca = ""
+    if _is_enrichment_text(ttf):
+        ttf = ""
 
     if marks == "1":
         if not options and ttf_options:
             row[idx["options"]] = row[idx["two_to_five_options"]]
             if _is_blank_answer(ca) and ttf:
-                row[idx["correct_answer"]] = row[idx["two_to_five_correct_answer"]]
+                row[idx["correct_answer"]] = ttf
             row[idx["two_to_five_options"]] = ""
             row[idx["two_to_five_correct_answer"]] = ""
         elif _is_blank_answer(ca) and ttf:
-            row[idx["correct_answer"]] = row[idx["two_to_five_correct_answer"]]
+            row[idx["correct_answer"]] = ttf
             row[idx["two_to_five_correct_answer"]] = ""
         return
 
@@ -940,15 +1328,70 @@ def _place_answer_columns(row: List[str], idx: dict, marks: str) -> None:
 
     if options and not ttf_options:
         row[idx["two_to_five_options"]] = row[idx["options"]]
-        row[idx["options"]] = ""
+    elif ttf_options and not options:
+        row[idx["options"]] = row[idx["two_to_five_options"]]
     if _is_blank_answer(ttf) and not _is_blank_answer(ca):
-        row[idx["two_to_five_correct_answer"]] = row[idx["correct_answer"]]
+        row[idx["two_to_five_correct_answer"]] = ca if ca else row[idx["correct_answer"]]
+        if _is_enrichment_text(row[idx["two_to_five_correct_answer"]]):
+            row[idx["two_to_five_correct_answer"]] = ""
     elif _is_blank_answer(ca) and not _is_blank_answer(ttf):
-        row[idx["correct_answer"]] = row[idx["two_to_five_correct_answer"]]
+        row[idx["correct_answer"]] = ttf
 
 
 def _question_identity(text: str) -> str:
     return re.sub(r"\s+", " ", text or "").strip().casefold()
+
+
+def _looks_like_descriptive_stem(text: str) -> bool:
+    """True when a stem reads like a 2-5 mark problem, not a 1-mark MCQ.
+
+    Works across all subjects: math, science, social studies, languages, etc.
+    """
+    stem = re.sub(r"\s+", " ", (text or "").strip())
+    if len(stem) >= 80:
+        return True
+    if _DESCRIPTIVE_STEM_RE.match(stem):
+        return True
+    if stem.endswith(" is") and "?" not in stem and len(stem) > 30:
+        return True
+    if "?" in stem and len(stem) > 60:
+        return True
+    return False
+
+
+def _row_has_any_options(row: List[str], idx: dict) -> bool:
+    return bool(
+        _cell(row, idx, "options") or _cell(row, idx, "two_to_five_options")
+    )
+
+
+def _row_missing_mcq_options(row: List[str], idx: dict) -> bool:
+    """True when a question has no A/B/C/D choices in either options column."""
+    q_pos = idx.get("question_text_en")
+    if q_pos is None or len(row) <= q_pos or not row[q_pos].strip():
+        return False
+    return not _row_has_any_options(row, idx)
+
+
+def _questions_missing_mcq_options(tsv_text: str) -> List[str]:
+    rows = parse_tsv(tsv_text)
+    if not rows:
+        return []
+    header = [c.strip() for c in rows[0]]
+    has_header = bool(header) and header[0].lower() == "board_id"
+    cols = header if has_header else list(TSV_COLUMNS)
+    body = rows[1:] if has_header else rows
+    idx = {c.strip().lower(): i for i, c in enumerate(cols)}
+    q_pos = idx.get("question_text_en")
+    if q_pos is None:
+        return []
+    missing = []
+    for row in body:
+        if len(row) <= q_pos:
+            continue
+        if _row_missing_mcq_options(row, idx) and row[q_pos].strip():
+            missing.append(row[q_pos].strip())
+    return missing
 
 
 def _row_missing_descriptive_answer(row: List[str], idx: dict) -> bool:
@@ -1000,6 +1443,22 @@ def _answer_fill_directive(missing_questions: List[str]) -> str:
         "Output a complete 17-column TSV containing ONLY these questions. Fill "
         "BOTH correct_answer and two_to_five_correct_answer with the full answer "
         "text. Do not summarise. Do not leave answers blank.\n\n"
+        f"{listed}"
+    )
+
+
+def _options_fill_directive(missing_questions: List[str]) -> str:
+    listed = "\n".join(f"- {q[:160]}" for q in missing_questions)
+    return (
+        "OPTIONS FILL REQUIRED. These questions have no A/B/C/D choices. "
+        "If the PDF printed options, copy them WORD-FOR-WORD. If it did not, "
+        "create four distinct grounded choices. Put the printed/correct answer "
+        "as exactly one of A/B/C/D. Fill the options column as JSON "
+        '{"A":"...","B":"...","C":"...","D":"..."}. Also copy the same JSON '
+        "into two_to_five_options for 2-5 mark rows. Keep correct_answer as "
+        "the matching letter when the row is 1-mark; keep the full answer text "
+        "for 2-5 mark rows.\n\n"
+        "Output a complete 17-column TSV containing ONLY these questions.\n\n"
         f"{listed}"
     )
 
@@ -1061,6 +1520,367 @@ def _overlay_answers(base_tsv: str, fill_tsv: str) -> str:
                     if not _is_blank_answer(value):
                         padded[dst] = value
         out.append(padded)
+
+    buf = io.StringIO()
+    csv.writer(buf, delimiter="\t", quotechar='"', lineterminator="\n").writerows(out)
+    return buf.getvalue().rstrip("\n")
+
+
+def _overlay_mcq_options(base_tsv: str, fill_tsv: str) -> str:
+    """Copy filled MCQ options onto matching questions without dropping rows."""
+    fill_rows = parse_tsv(fill_tsv)
+    if not fill_rows:
+        return base_tsv
+    fill_header = [c.strip() for c in fill_rows[0]]
+    fill_has_header = bool(fill_header) and fill_header[0].lower() == "board_id"
+    fill_cols = fill_header if fill_has_header else list(TSV_COLUMNS)
+    fill_body = fill_rows[1:] if fill_has_header else fill_rows
+    fill_idx = {c.strip().lower(): i for i, c in enumerate(fill_cols)}
+    q_fill = fill_idx.get("question_text_en")
+    if q_fill is None:
+        return base_tsv
+
+    by_id = {}
+    for row in fill_body:
+        if len(row) <= q_fill:
+            continue
+        identity = _question_identity(row[q_fill])
+        if identity and not _row_missing_mcq_options(row, fill_idx):
+            by_id[identity] = row
+    if not by_id:
+        return base_tsv
+
+    base_rows = parse_tsv(base_tsv)
+    if not base_rows:
+        return base_tsv
+    header = [c.strip() for c in base_rows[0]]
+    has_header = bool(header) and header[0].lower() == "board_id"
+    cols = header if has_header else list(TSV_COLUMNS)
+    body = base_rows[1:] if has_header else base_rows
+    idx = {c.strip().lower(): i for i, c in enumerate(cols)}
+    q_pos = idx.get("question_text_en")
+    if q_pos is None:
+        return base_tsv
+
+    option_fields = ("options", "correct_answer", "two_to_five_options")
+    out = [list(cols)]
+    for row in body:
+        padded = list(row)
+        if len(padded) > q_pos and _row_missing_mcq_options(padded, idx):
+            incoming = by_id.get(_question_identity(padded[q_pos]))
+            if incoming is not None:
+                for field in option_fields:
+                    src = fill_idx.get(field)
+                    dst = idx.get(field)
+                    if src is None or dst is None or src >= len(incoming):
+                        continue
+                    value = incoming[src]
+                    if dst >= len(padded):
+                        padded.extend([""] * (dst - len(padded) + 1))
+                    if not _is_blank_answer(value):
+                        padded[dst] = value
+        out.append(padded)
+
+    buf = io.StringIO()
+    csv.writer(buf, delimiter="\t", quotechar='"', lineterminator="\n").writerows(out)
+    return buf.getvalue().rstrip("\n")
+
+
+def _enrichment_is_wrong_script(text: str, language: str) -> bool:
+    """True when enrichment is English prose but the selected medium is not."""
+    code = (language or "").strip().lower()
+    if not code or code in ("auto", "en"):
+        return False
+    counts = _script_counts(text)
+    latin = counts.get("en", 0)
+    target = counts.get(code, 0)
+    return latin >= 80 and target < 40
+
+
+def _questions_with_wrong_enrichment_script(tsv_text: str, language: str) -> List[str]:
+    rows = parse_tsv(tsv_text)
+    if not rows:
+        return []
+    header = [c.strip() for c in rows[0]]
+    has_header = bool(header) and header[0].lower() == "board_id"
+    cols = header if has_header else list(TSV_COLUMNS)
+    body = rows[1:] if has_header else rows
+    idx = {c.strip().lower(): i for i, c in enumerate(cols)}
+    q_pos = idx.get("question_text_en")
+    expl_pos = idx.get("easy_explanation")
+    tip_pos = idx.get("memory_tip")
+    if q_pos is None:
+        return []
+    missing = []
+    for row in body:
+        if len(row) <= q_pos or not row[q_pos].strip():
+            continue
+        expl = row[expl_pos] if expl_pos is not None and len(row) > expl_pos else ""
+        tip = row[tip_pos] if tip_pos is not None and len(row) > tip_pos else ""
+        if _enrichment_is_wrong_script(expl, language) or _enrichment_is_wrong_script(tip, language):
+            missing.append(row[q_pos].strip())
+    return missing
+
+
+def _enrichment_rewrite_directive(questions: List[str], language: str) -> str:
+    listed = "\n".join(f"- {q[:160]}" for q in questions)
+    return (
+        "ENRICHMENT LANGUAGE CORRECTION. These rows have English easy_explanation "
+        "or memory_tip, but LANGUAGE="
+        f"{language}. Rewrite ONLY those two columns in LANGUAGE={language} "
+        "script. Keep formulas, digits, and SI units in Latin. Use section "
+        "labels in LANGUAGE script too (no English labels when LANGUAGE is non-English). "
+        "easy_explanation 800-2000 characters. memory_tip "
+        "500-1200 characters. Output a complete 17-column TSV of ONLY these "
+        "questions.\n\n"
+        f"{listed}"
+    )
+
+
+def _has_step_pattern(text: str) -> bool:
+    t = text or ""
+    if len(t.strip()) < 600:
+        return False
+    has_a = bool(re.search(r"Step\s*A", t, re.I)) or "ಹಂತ" in t
+    has_e = bool(re.search(r"Step\s*E", t, re.I)) or t.count("ಹಂತ") >= 4
+    return has_a and has_e
+
+
+def _has_memory_pattern(text: str) -> bool:
+    t = text or ""
+    if len(t.strip()) < 400:
+        return False
+    return bool(re.search(r"Part\s*1", t, re.I) and re.search(r"Part\s*5", t, re.I)) or t.count("ಭಾಗ") >= 3
+
+
+def _questions_with_thin_enrichment(tsv_text: str) -> List[str]:
+    rows = parse_tsv(tsv_text)
+    if not rows:
+        return []
+    header = [c.strip() for c in rows[0]]
+    has_header = bool(header) and header[0].lower() == "board_id"
+    cols = header if has_header else list(TSV_COLUMNS)
+    body = rows[1:] if has_header else rows
+    idx = {c.strip().lower(): i for i, c in enumerate(cols)}
+    q_pos = idx.get("question_text_en")
+    expl_pos = idx.get("easy_explanation")
+    tip_pos = idx.get("memory_tip")
+    if q_pos is None:
+        return []
+    missing = []
+    for row in body:
+        if len(row) <= q_pos or not row[q_pos].strip():
+            continue
+        expl = row[expl_pos] if expl_pos is not None and len(row) > expl_pos else ""
+        tip = row[tip_pos] if tip_pos is not None and len(row) > tip_pos else ""
+        if not _has_step_pattern(expl) or not _has_memory_pattern(tip):
+            missing.append(row[q_pos].strip())
+    return missing
+
+
+def _enrichment_pattern_directive(questions: List[str]) -> str:
+    listed = "\n".join(f"- {q[:160]}" for q in questions[:80])
+    return (
+        "EXPLANATION PATTERN REQUIRED. These questions are missing a complete "
+        "easy_explanation / memory_tip. Rewrite ONLY those two columns so they "
+        "match the printed correct_answer. Do not skip any question in this list.\n\n"
+        "easy_explanation MUST be 800-2000 characters and MUST use this pattern:\n"
+        "Step A: core idea in simple language and 2-3 examples.\n"
+        "Step B: full method or why the correct option is correct.\n"
+        "Step C: real-life analogy.\n"
+        "Step D: five very simple recap points.\n"
+        "Step E: exam scoring trick.\n"
+        "memory_tip MUST be 500-1200 characters with Parts 1-5 "
+        "(mnemonic, story, exam tips, variations, rough-sheet note).\n\n"
+        "Output a complete 17-column TSV containing ONLY these questions.\n\n"
+        f"{listed}"
+    )
+
+
+def _overlay_enrichment(base_tsv: str, fill_tsv: str) -> str:
+    """Copy rewritten explanations/tips onto matching questions."""
+    fill_rows = parse_tsv(fill_tsv)
+    if not fill_rows:
+        return base_tsv
+    fill_header = [c.strip() for c in fill_rows[0]]
+    fill_has_header = bool(fill_header) and fill_header[0].lower() == "board_id"
+    fill_cols = fill_header if fill_has_header else list(TSV_COLUMNS)
+    fill_body = fill_rows[1:] if fill_has_header else fill_rows
+    fill_idx = {c.strip().lower(): i for i, c in enumerate(fill_cols)}
+    q_fill = fill_idx.get("question_text_en")
+    if q_fill is None:
+        return base_tsv
+    by_id = {}
+    for row in fill_body:
+        if len(row) <= q_fill:
+            continue
+        identity = _question_identity(row[q_fill])
+        if identity:
+            by_id[identity] = row
+    if not by_id:
+        return base_tsv
+    base_rows = parse_tsv(base_tsv)
+    if not base_rows:
+        return base_tsv
+    header = [c.strip() for c in base_rows[0]]
+    has_header = bool(header) and header[0].lower() == "board_id"
+    cols = header if has_header else list(TSV_COLUMNS)
+    body = base_rows[1:] if has_header else base_rows
+    idx = {c.strip().lower(): i for i, c in enumerate(cols)}
+    q_pos = idx.get("question_text_en")
+    if q_pos is None:
+        return base_tsv
+    out = [list(cols)]
+    for row in body:
+        padded = list(row)
+        if len(padded) > q_pos:
+            incoming = by_id.get(_question_identity(padded[q_pos]))
+            if incoming is not None:
+                expl_src = fill_idx.get("easy_explanation")
+                tip_src = fill_idx.get("memory_tip")
+                ca_src = fill_idx.get("correct_answer")
+                expl_val = incoming[expl_src] if expl_src is not None and expl_src < len(incoming) else ""
+                tip_val = incoming[tip_src] if tip_src is not None and tip_src < len(incoming) else ""
+                ca_val = incoming[ca_src] if ca_src is not None and ca_src < len(incoming) else ""
+                if _looks_like_memory_tip_text(expl_val) and _looks_like_step_explanation(ca_val):
+                    expl_val, tip_val = ca_val, expl_val
+                elif _looks_like_memory_tip_text(expl_val) and not _looks_like_step_explanation(expl_val):
+                    if not _looks_like_memory_tip_text(tip_val):
+                        tip_val = expl_val
+                    expl_val = ca_val if _looks_like_step_explanation(ca_val) else ""
+                elif _looks_like_step_explanation(tip_val) and _looks_like_memory_tip_text(expl_val):
+                    expl_val, tip_val = tip_val, expl_val
+                for field, value in (
+                    ("easy_explanation", expl_val),
+                    ("memory_tip", tip_val),
+                ):
+                    dst = idx.get(field)
+                    if dst is None:
+                        continue
+                    if dst >= len(padded):
+                        padded.extend([""] * (dst - len(padded) + 1))
+                    if value and str(value).strip():
+                        padded[dst] = value
+        out.append(padded)
+    buf = io.StringIO()
+    csv.writer(buf, delimiter="\t", quotechar='"', lineterminator="\n").writerows(out)
+    return buf.getvalue().rstrip("\n")
+
+
+def _fill_thin_enrichment(
+    client, model: str, max_tokens: int, base: str, merged_tsv: str,
+    *, synthesize_missing: bool = True,
+) -> tuple:
+    """Fill Step A-E / Parts 1-5 in batches after volume generation."""
+    merged = merged_tsv
+    prompt_tokens = 0
+    completion_tokens = 0
+    for _ in range(16):
+        leftover = _questions_with_thin_enrichment(merged)
+        if not leftover:
+            break
+        fill = _stream_call(
+            client, model, max_tokens,
+            f"{base}\n\n{_enrichment_pattern_directive(leftover[:8])}",
+        )
+        prompt_tokens += fill.prompt_tokens
+        completion_tokens += fill.completion_tokens
+        merged = _overlay_enrichment(merged, fill.text)
+        merged = _merge_tsv([merged])
+        merged = _ensure_options_for_all_rows(merged, synthesize_missing=synthesize_missing)
+    return merged, prompt_tokens, completion_tokens
+
+
+def _data_row_count(tsv_text: str) -> int:
+    rows = parse_tsv(tsv_text)
+    if not rows:
+        return 0
+    header = [c.strip() for c in rows[0]]
+    has_header = bool(header) and header[0].lower() == "board_id"
+    body = rows[1:] if has_header else rows
+    return sum(1 for row in body if any(str(cell or "").strip() for cell in row))
+
+
+def _script_polish_directive(language: str, current_tsv: str) -> str:
+    code = (language or "").strip().lower()
+    return (
+        "SCRIPT ACCURACY CORRECTION PASS.\n\n"
+        f"LANGUAGE={code}. Rewrite the TSV so wording is natural, correct {code} script, "
+        "and grammatically clean, while preserving the same question meaning and answer meaning.\n"
+        "Do NOT add/remove/reorder rows. Do NOT change board/class/subject/unit/marks/question_type.\n"
+        "Keep all numbers, formulas, option letters (A/B/C/D), and mathematical symbols intact.\n"
+        "Do NOT invent new questions. Do NOT translate medium.\n"
+        "Fix OCR-style broken words and malformed conjuncts.\n"
+        "Output a full strict 17-column TSV with header.\n\n"
+        "CURRENT TSV TO CORRECT:\n"
+        f"{current_tsv}"
+    )
+
+
+def _overlay_script_polish(base_tsv: str, fill_tsv: str) -> str:
+    """Copy polished wording onto existing rows without dropping any question."""
+    fill_rows = parse_tsv(fill_tsv)
+    if not fill_rows:
+        return base_tsv
+    fill_header = [c.strip() for c in fill_rows[0]]
+    fill_has_header = bool(fill_header) and fill_header[0].lower() == "board_id"
+    fill_cols = fill_header if fill_has_header else list(TSV_COLUMNS)
+    fill_body = fill_rows[1:] if fill_has_header else fill_rows
+    fill_idx = {c.strip().lower(): i for i, c in enumerate(fill_cols)}
+    q_fill = fill_idx.get("question_text_en")
+    if q_fill is None or not fill_body:
+        return base_tsv
+
+    base_rows = parse_tsv(base_tsv)
+    if not base_rows:
+        return base_tsv
+    header = [c.strip() for c in base_rows[0]]
+    has_header = bool(header) and header[0].lower() == "board_id"
+    cols = header if has_header else list(TSV_COLUMNS)
+    body = base_rows[1:] if has_header else base_rows
+    idx = {c.strip().lower(): i for i, c in enumerate(cols)}
+    q_pos = idx.get("question_text_en")
+    if q_pos is None:
+        return base_tsv
+
+    text_fields = (
+        "question_text_en", "options", "correct_answer",
+        "easy_explanation", "memory_tip",
+        "two_to_five_options", "two_to_five_correct_answer",
+    )
+
+    def _copy_fields(padded: List[str], incoming: List[str]) -> List[str]:
+        for field in text_fields:
+            src = fill_idx.get(field)
+            dst = idx.get(field)
+            if src is None or dst is None or src >= len(incoming):
+                continue
+            value = incoming[src]
+            if dst >= len(padded):
+                padded.extend([""] * (dst - len(padded) + 1))
+            if value and str(value).strip():
+                padded[dst] = value
+        return padded
+
+    out = [list(cols)]
+    if len(fill_body) == len(body):
+        for row, incoming in zip(body, fill_body):
+            out.append(_copy_fields(list(row), incoming))
+    else:
+        by_id = {}
+        for incoming in fill_body:
+            if len(incoming) <= q_fill:
+                continue
+            identity = _question_identity(incoming[q_fill])
+            if identity:
+                by_id[identity] = incoming
+        for row in body:
+            padded = list(row)
+            if len(padded) > q_pos:
+                incoming = by_id.get(_question_identity(padded[q_pos]))
+                if incoming is not None:
+                    padded = _copy_fields(padded, incoming)
+            out.append(padded)
 
     buf = io.StringIO()
     csv.writer(buf, delimiter="\t", quotechar='"', lineterminator="\n").writerows(out)
@@ -1221,6 +2041,7 @@ def stamp_known_columns(
     grade: str = "",
     subject: str = "",
     unit: str = "",
+    question_from: str = "",
 ) -> str:
     """Overwrite the columns whose correct values are already known.
 
@@ -1258,6 +2079,7 @@ def stamp_known_columns(
         "grade": grade,
         "subject": subject,
         "unit": unit,
+        "question_from": question_from,
     }
     width = len(cols)
 
@@ -1272,6 +2094,146 @@ def stamp_known_columns(
 
     buf = io.StringIO()
     csv.writer(buf, delimiter="\t", quotechar='"', lineterminator="\n").writerows(out)
+    return buf.getvalue().rstrip("\n")
+
+
+def _force_band_marks(tsv_text: str, band: Optional[str]) -> str:
+    """Keep every row on the mark value this request was assigned.
+
+    Models often tag 2-5 mark questions as 1-mark MCQs once options are
+    required. The fan-out already asked for one band, so the mark is known.
+    """
+    if not band:
+        return tsv_text
+    match = re.match(r"(\d+)", band)
+    if not match or match.group(1) not in _TYPE_BY_MARK:
+        return tsv_text
+    mark = match.group(1)
+    rows = parse_tsv(tsv_text)
+    if not rows:
+        return tsv_text
+    header = [c.strip() for c in rows[0]]
+    has_header = bool(header) and header[0].lower() == "board_id"
+    cols = header if has_header else list(TSV_COLUMNS)
+    body = rows[1:] if has_header else rows
+    idx = {c.strip().lower(): i for i, c in enumerate(cols)}
+    if "marks" not in idx:
+        return tsv_text
+    width = len(cols)
+    out: List[List[str]] = [list(cols)]
+    for row in body:
+        padded = (list(row) + [""] * width)[:width]
+        padded[idx["marks"]] = mark
+        if "question_type" in idx:
+            padded[idx["question_type"]] = _TYPE_BY_MARK[mark]
+        _place_answer_columns(padded, idx, mark)
+        out.append(padded)
+    buf = io.StringIO()
+    csv.writer(buf, delimiter="\t", quotechar='"', lineterminator="\n").writerows(out)
+    return buf.getvalue().rstrip("\n")
+
+
+def _selected_mark_values(selection: str) -> List[str]:
+    return {
+        "Only 1 Mark": ["1"],
+        "MCQs Only": ["1"],
+        "Only 2-5 Marks": ["2", "3", "4", "5"],
+        "Long Answers Only": ["4", "5"],
+    }.get(selection or "All Questions", ["1", "2", "3", "4", "5"])
+
+
+def _mark_counts(tsv_text: str) -> dict:
+    rows = parse_tsv(tsv_text)
+    if not rows:
+        return {}
+    header = [c.strip() for c in rows[0]]
+    has_header = bool(header) and header[0].lower() == "board_id"
+    cols = header if has_header else list(TSV_COLUMNS)
+    body = rows[1:] if has_header else rows
+    try:
+        mark_at = [c.lower() for c in cols].index("marks")
+    except ValueError:
+        return {}
+    counts: dict = {}
+    for row in body:
+        if len(row) <= mark_at:
+            continue
+        match = re.search(r"[1-5]", row[mark_at] or "")
+        if not match:
+            continue
+        mark = match.group(0)
+        counts[mark] = counts.get(mark, 0) + 1
+    return counts
+
+
+def _short_mark_quotas(tsv_text: str, max_questions: int, selection: str) -> List[tuple]:
+    """How many extra rows each selected mark still needs for an even split."""
+    marks = _selected_mark_values(selection)
+    if not marks or max_questions <= 0:
+        return []
+    per_mark = max(1, max_questions // len(marks))
+    counts = _mark_counts(tsv_text)
+    short = []
+    for mark in marks:
+        need = per_mark - counts.get(mark, 0)
+        if need > 0:
+            short.append((mark, need))
+    return short
+
+
+def _limit_mark_share(tsv_text: str, max_questions: int, selection: str) -> str:
+    """Keep as many unique questions as the cap allows.
+
+    When over the cap, extra rows of an over-quota mark are dropped first so
+    2/3/5 mark questions already in the set are preserved.
+    """
+    if max_questions <= 0:
+        return tsv_text
+    rows = parse_tsv(tsv_text)
+    if not rows:
+        return tsv_text
+    header = [c.strip() for c in rows[0]]
+    has_header = bool(header) and header[0].lower() == "board_id"
+    cols = header if has_header else list(TSV_COLUMNS)
+    body = rows[1:] if has_header else rows
+    if len(body) <= max_questions:
+        return tsv_text
+    try:
+        mark_at = [c.lower() for c in cols].index("marks")
+    except ValueError:
+        return _deduplicate_and_limit(tsv_text, max_questions)
+
+    preferred = _selected_mark_values(selection)
+    per_mark = max(1, max_questions // max(1, len(preferred)))
+
+    def _mark_of(row: List[str]) -> str:
+        if len(row) <= mark_at:
+            return ""
+        match = re.search(r"[1-5]", row[mark_at] or "")
+        return match.group(0) if match else ""
+
+    kept: List[List[str]] = []
+    seen: dict = {}
+    overflow: List[List[str]] = []
+    for row in body:
+        mark = _mark_of(row)
+        if mark in preferred and seen.get(mark, 0) >= per_mark:
+            overflow.append(row)
+            continue
+        if mark:
+            seen[mark] = seen.get(mark, 0) + 1
+        kept.append(row)
+        if len(kept) >= max_questions:
+            break
+    for row in overflow:
+        if len(kept) >= max_questions:
+            break
+        kept.append(row)
+
+    buf = io.StringIO()
+    csv.writer(buf, delimiter="\t", quotechar='"', lineterminator="\n").writerows(
+        [header if has_header else list(TSV_COLUMNS), *kept]
+    )
     return buf.getvalue().rstrip("\n")
 
 
@@ -1349,6 +2311,8 @@ def _extract_units(
     max_questions: int = 0,
     split_by_mark: bool = True,
     generate_from_content: bool = False,
+    correction_client=None,
+    correction_model: str = "",
 ) -> TsvExtraction:
     """Extract a list of ``(chapter_name, chapter_text)`` units and merge them.
 
@@ -1371,8 +2335,17 @@ def _extract_units(
     N times as many (unit, band) requests at once as one key alone could.
     """
     client_list = list(clients) if isinstance(clients, (list, tuple)) else [clients]
+    rewrite_client = correction_client
+    rewrite_model = (correction_model or "").strip() or "gpt-4o"
+    copy_only = not generate_from_content
 
     bands = _BAND_PLAN.get(question_selection or "All Questions") if split_by_mark else None
+    # Mark-band fan-out helps copy-only runs stay within token limits. In
+    # Maximum mode it duplicates the same printed exercises across five bands,
+    # then dedup collapses them to ~20 rows. One mixed-mark request per
+    # chapter chunk produces far more unique questions.
+    if generate_from_content:
+        bands = None
     fan_out = bool(bands) and len(bands) >= 2
 
     tasks = []  # (unit_name, unit_text, band or None)
@@ -1383,13 +2356,21 @@ def _extract_units(
             tasks.append((name, text, None))
 
     per_section_target = (
-        max(5, (max_questions + len(tasks) - 1) // len(tasks))
+        max(20, (max_questions + len(tasks) - 1) // len(tasks))
         if generate_from_content and max_questions > 0 and tasks else 0
     )
     per_section_min = (
-        max(8, (min_questions + len(tasks) - 1) // len(tasks))
+        max(12, (min_questions + len(tasks) - 1) // len(tasks))
         if split_by_mark and min_questions > 0 and tasks else 0
     )
+    # #region agent log
+    try:
+        import time as _t
+        with open(Path(__file__).resolve().parent.parent / "debug-56cf54.log", "a", encoding="utf-8") as _f:
+            _f.write(json.dumps({"sessionId":"56cf54","hypothesisId":"H4","location":"tsv_extractor.py:_extract_units","message":"extract units plan","data":{"language":language,"generate":generate_from_content,"split_by_mark":split_by_mark,"tasks":len(tasks),"per_section_target":per_section_target,"min_questions":min_questions,"max_questions":max_questions,"model":model,"units":len(units)},"timestamp":int(_t.time()*1000)}, ensure_ascii=False)+"\n")
+    except Exception:
+        pass
+    # #endregion
 
     def _one(client, name: str, text: str, band: Optional[str],
              evt: Optional[threading.Event] = None) -> tuple:
@@ -1420,14 +2401,19 @@ def _extract_units(
                 "options, and printed answers MUST stay in that medium. Do not "
                 "translate. Do not output the other medium. Latin digits, "
                 "formulas, and SI units may appear inside a question; the stem "
-                "itself must still be the selected medium."
+                "itself must still be the selected medium. easy_explanation and "
+                "memory_tip MUST also be written in LANGUAGE="
+                f"{effective_language} (English prose is forbidden unless "
+                "LANGUAGE=en)."
             )
         if band:
             base = f"{base}\n\n{_band_directive(band)}"
+            if generate_from_content:
+                base = f"{base}\n\n{_band_generation_directive(band, per_section_target)}"
         elif generate_from_content:
             base = f"{base}\n\n{_generation_directive(per_section_target, question_selection)}"
         else:
-            base = f"{base}\n\n{_ANSWER_REQUIRED_DIRECTIVE}"
+            base = f"{base}\n\n{_ANSWER_REQUIRED_DIRECTIVE}\n\n{_LBA_SEVENTEEN_COLUMN_DIRECTIVE}"
 
         label = f"{name}{f' [{band}]' if band else ''}"
         collected: List[str] = []
@@ -1437,6 +2423,8 @@ def _extract_units(
         prompt = base
         truncated = False
         malformed_rows = 0
+        empty_rounds = 0
+        garbled_rejections = 0
 
         for attempt in range(MAX_CONTINUATIONS + 1):
             result = _stream_call(client, model, max_tokens, prompt, evt if attempt == 0 else None)
@@ -1465,7 +2453,9 @@ def _extract_units(
                 piece, text, language=effective_language,
             )
             piece, stub_rejections = filter_answer_key_stub_rows(piece)
-            malformed_rows += script_rejections + stub_rejections
+            piece, garbled_this = filter_garbled_question_rows(piece)
+            garbled_rejections += garbled_this
+            malformed_rows += script_rejections + stub_rejections + garbled_this
             if invalid:
                 # Preserve every valid row but never allow a ragged row to
                 # shift question text/options into neighboring columns.
@@ -1478,32 +2468,72 @@ def _extract_units(
                     captured_identities.add(identity)
                     unique_new.append(question)
             new_questions = unique_new
-            if not new_questions and attempt > 0:
-                break  # nothing further to gain; stop paying for empty rounds
-            if not new_questions and attempt == 0 and not truncated:
-                break  # empty section — do not spend continuations on it
+            section_min = _section_question_floor(text, per_section_min, copy_only=copy_only)
+            still_short = (
+                (generate_from_content and per_section_target > 0
+                 and len(captured) + len(new_questions) < per_section_target)
+                or (
+                    not generate_from_content
+                    and section_min > 0
+                    and len(captured) + len(new_questions) < section_min
+                )
+            )
+            max_empty = 16 if generate_from_content else 2
+            if not new_questions:
+                can_retry = (
+                    still_short
+                    and attempt < MAX_CONTINUATIONS
+                    and empty_rounds < max_empty
+                    and (generate_from_content or truncated or attempt > 0)
+                )
+                if can_retry:
+                    empty_rounds += 1
+                    if generate_from_content and empty_rounds >= 4:
+                        prompt = (
+                            f"{base}\n\n"
+                            f"{_fresh_generation_directive(captured, per_section_target)}"
+                        )
+                    else:
+                        prompt = (
+                            f"{base}\n\n{_generation_continuation_directive(captured, per_section_target)}"
+                            if generate_from_content else
+                            f"{base}\n\n{_more_questions_directive(captured)}"
+                        )
+                    continue
+                break
 
             collected.append(piece)
             captured.extend(new_questions)
+            empty_rounds = 0
 
+            stems_unclear = any(_looks_truncated_stem(q) for q in captured)
             generation_shortfall = generate_from_content and len(captured) < per_section_target
             extraction_shortfall = (
                 not generate_from_content
-                and per_section_min > 0
-                and len(captured) < per_section_min
+                and section_min > 0
+                and (len(captured) < section_min or stems_unclear)
             )
-            if not truncated and not generation_shortfall and not extraction_shortfall:
+            if generate_from_content and stems_unclear and len(captured) < max(section_min, per_section_target):
+                generation_shortfall = True
+            # Never stop after the first short reply in Maximum mode.
+            min_rounds = 6 if generate_from_content else 1
+            if (
+                not truncated
+                and not generation_shortfall
+                and not extraction_shortfall
+                and attempt + 1 >= min_rounds
+            ):
                 break
             if attempt == MAX_CONTINUATIONS:
                 break
-            if generation_shortfall:
-                prompt = f"{base}\n\n{_generation_continuation_directive(captured, per_section_target)}"
+            if generation_shortfall or (generate_from_content and attempt + 1 < min_rounds):
+                prompt = f"{base}\n\n{_generation_continuation_directive(captured, per_section_target or 20)}"
             elif extraction_shortfall and not truncated:
                 prompt = f"{base}\n\n{_more_questions_directive(captured)}"
             else:
                 prompt = f"{base}\n\n{_continuation_directive(captured)}"
 
-        merged = _merge_tsv(collected) if len(collected) > 1 else (collected[0] if collected else "")
+        merged = _merge_tsv(collected) if collected else ""
         missing_answers = _questions_missing_descriptive_answers(merged)
         if missing_answers:
             fill = _stream_call(
@@ -1514,11 +2544,73 @@ def _extract_units(
             tokens[1] += fill.completion_tokens
             merged = _overlay_answers(merged, fill.text)
             merged = _merge_tsv([merged])
+        missing_options = _questions_missing_mcq_options(merged)
+        if missing_options:
+            fill = _stream_call(
+                client, model, max_tokens,
+                f"{base}\n\n{_options_fill_directive(missing_options)}",
+            )
+            tokens[0] += fill.prompt_tokens
+            tokens[1] += fill.completion_tokens
+            merged = _overlay_mcq_options(merged, fill.text)
+            merged = _merge_tsv([merged])
+        if merged.strip():
+            merged = _ensure_options_for_all_rows(merged, synthesize_missing=generate_from_content)
+        # In Maximum mode, do not spend this section's replies on Step A-E.
+        # Long explanations cap each call at a handful of rows. Fill them
+        # after the PDF has enough unique questions.
+        if not generate_from_content:
+            thin = _questions_with_thin_enrichment(merged)
+            if thin:
+                fill = _stream_call(
+                    rewrite_client or client,
+                    rewrite_model if rewrite_client else model,
+                    max_tokens,
+                    f"{base}\n\n{_enrichment_pattern_directive(thin)}",
+                )
+                tokens[0] += fill.prompt_tokens
+                tokens[1] += fill.completion_tokens
+                merged = _overlay_enrichment(merged, fill.text)
+                merged = _merge_tsv([merged])
+        wrong_enrichment = _questions_with_wrong_enrichment_script(merged, effective_language)
+        # #region agent log
+        try:
+            import time as _t
+            with open(Path(__file__).resolve().parent.parent / "debug-56cf54.log", "a", encoding="utf-8") as _f:
+                _f.write(json.dumps({"sessionId":"56cf54","hypothesisId":"H5","location":"tsv_extractor.py:_one_done","message":"section result","data":{"label":label,"effective_language":effective_language,"captured":len(captured),"garbled_dropped":garbled_rejections,"wrong_enrichment":len(wrong_enrichment),"generate":generate_from_content,"target":per_section_target,"q0":(captured[0][:60] if captured else "")},"timestamp":int(_t.time()*1000)}, ensure_ascii=False)+"\n")
+        except Exception:
+            pass
+        # #endregion
+        if wrong_enrichment:
+            rewrite = _stream_call(
+                rewrite_client or client,
+                rewrite_model if rewrite_client else model,
+                max_tokens,
+                f"{base}\n\n{_enrichment_rewrite_directive(wrong_enrichment, effective_language)}",
+            )
+            tokens[0] += rewrite.prompt_tokens
+            tokens[1] += rewrite.completion_tokens
+            merged = _overlay_enrichment(merged, rewrite.text)
+            merged = _merge_tsv([merged])
+        if (effective_language or "").strip().lower() in {"kn", "ta", "te", "ml", "hi", "mr", "bn", "gu", "pa", "or"} and merged.strip():
+            polish = _stream_call(
+                rewrite_client or client,
+                rewrite_model if rewrite_client else model,
+                max_tokens,
+                f"{base}\n\n{_script_polish_directive(effective_language, merged)}",
+            )
+            tokens[0] += polish.prompt_tokens
+            tokens[1] += polish.completion_tokens
+            polished = _merge_tsv([_repair_model_tsv(polish.text)])
+            if _data_row_count(polished) > 0:
+                merged = _overlay_script_polish(merged, polished)
         # Stamp each unit with its own name so that, once everything is merged,
         # every row still says which chapter it came from.
         stamped = stamp_known_columns(
             merged, board_id=board_id, grade=class_value, subject=subject, unit=name,
+            question_from="LBA" if copy_only else "",
         )
+        stamped = _force_band_marks(stamped, band)
         return stamped, (label if truncated else None), tokens, malformed_rows
 
     results: List[str] = []
@@ -1617,6 +2709,19 @@ def _extract_units(
     merged = normalize_mark_columns(
         _deduplicate_and_limit(_merge_tsv(results), max_questions)
     )
+    if generate_from_content and min_questions > 0:
+        merged, boost_pt, boost_ct = _top_up_generation_if_short(
+            client_list[0], model, max_tokens, units, merged,
+            min_questions=min_questions,
+            max_questions=max_questions,
+            class_value=class_value,
+            subject=subject,
+            question_selection=question_selection,
+            language=language,
+            board_id=board_id,
+        )
+        total_prompt_tokens += boost_pt
+        total_completion_tokens += boost_ct
     # Diagnostic: if 0 questions were extracted, include a hint about what happened
     question_count_check = max(0, len(parse_tsv(merged)) - 1)
     if question_count_check == 0 and results:
@@ -1629,10 +2734,38 @@ def _extract_units(
                 f"Raw response preview: {raw_sample}"
             ),
         ))
-    # Preserve option order and answer placement exactly as printed. Missing
-    # options are valid for ordinary short/long-answer questions and must not
-    # trigger generated distractors or a misleading warning.
-    merged, _rows_without_options = normalize_option_cells(merged)
+    # Textbook Maximum mode synthesizes A/B/C/D when the PDF omitted them.
+    # LBA / Q&A copy mode keeps only printed options.
+    merged = _ensure_options_for_all_rows(merged, synthesize_missing=generate_from_content)
+    if units:
+        combined_text = "\n\n".join(text for _, text in units)[:48_000]
+        unit_name = units[0][0] if len(units) == 1 else "Full chapter"
+        effective_language = language if language and language != "auto" else detect_source_language(combined_text)
+        base = render_prompt(
+            combined_text, class_value, subject, unit_name,
+            question_selection, effective_language, board_id,
+        )
+        if copy_only:
+            base = f"{base}\n\n{_LBA_SEVENTEEN_COLUMN_DIRECTIVE}"
+        merged, enrich_pt, enrich_ct = _fill_thin_enrichment(
+            rewrite_client or client_list[0],
+            rewrite_model if rewrite_client else model,
+            max_tokens,
+            base,
+            merged,
+            synthesize_missing=generate_from_content,
+        )
+        total_prompt_tokens += enrich_pt
+        total_completion_tokens += enrich_ct
+    merged, rows_without_options = normalize_option_cells(merged)
+    if rows_without_options:
+        warnings.append(ExtractionWarning(
+            kind=WARNING_MISSING_OPTIONS,
+            message=(
+                f"{rows_without_options} question(s) still have no A/B/C/D options. "
+                "Re-run this PDF or edit those rows before export."
+            ),
+        ))
 
     question_count = max(0, len(parse_tsv(merged)) - 1)
     if generate_from_content and question_selection == "All Questions":
@@ -1677,8 +2810,10 @@ def _deduplicate_and_limit(tsv_text: str, maximum: int) -> str:
 
     Uses two dedup strategies:
     1. Exact match (after whitespace normalization + casefolding)
-    2. Prefix match (first 80 chars after stripping question numbers/prefixes)
+    2. Prefix match (first 140 chars after stripping question numbers/prefixes)
        to catch the same question re-extracted with slight formatting differences.
+       The window is long enough that similar math stems with different numbers
+       are kept as distinct questions.
     """
     rows = parse_tsv(tsv_text)
     if not rows:
@@ -1700,9 +2835,11 @@ def _deduplicate_and_limit(tsv_text: str, maximum: int) -> str:
         if not identity or identity in seen_exact:
             continue
 
-        # Also check prefix-based dedup (first 80 chars after stripping numbering)
+        # Prefix dedup only for long, letter-heavy stems. Fill-in-the-blank
+        # items often share "______ ..." and must not collapse to one row.
         stripped = _prefix_re.sub("", identity).strip()
-        prefix_key = stripped[:80]
+        letters = sum(1 for char in stripped if char.isalpha())
+        prefix_key = stripped[:140] if letters >= 40 else ""
         if prefix_key and prefix_key in seen_prefix:
             continue
 
@@ -1718,6 +2855,37 @@ def _deduplicate_and_limit(tsv_text: str, maximum: int) -> str:
     return buf.getvalue().rstrip("\n")
 
 
+def _compact_volume_rule(target: int) -> str:
+    """Ask for many one-line TSV rows; Step A-E is filled in a later pass."""
+    return (
+        "VOLUME ROW FORMAT. Put every TSV row on ONE physical line. Never put a "
+        "newline or tab inside a cell. Write easy_explanation as one short sentence "
+        "(under 160 characters) and memory_tip as one short sentence (under 80 "
+        "characters). Do NOT write Step A-E or Parts 1-5 in this reply; those are "
+        "filled later. Return at least 15 NEW questions in this reply. "
+        "The end-of-chapter exercise list is NOT enough. After copying printed "
+        "items, you MUST invent additional questions from the chapter paragraphs, "
+        f"definitions, examples, and diagrams until you reach {target} rows. "
+        "Stopping at 1-10 printed exercises is a failure."
+    )
+
+
+def _band_generation_directive(band: str, target: int) -> str:
+    return (
+        f"MAXIMUM MODE FOR {band} ONLY. First copy every printed {band} question "
+        f"and its printed answer from this section. Then GENERATE additional "
+        f"distinct {band} questions grounded only in this section until you "
+        f"output {target} rows. Do not include other mark values. marks MUST be "
+        f"{band.split()[0] if band else ''} for every row. "
+        "Copy full printed stems and printed options. Every row MUST include "
+        "four options A/B/C/D in the options column. "
+        "Write easy_explanation and memory_tip in the selected LANGUAGE script, "
+        "never as English paragraphs when LANGUAGE is not en. "
+        f"{_compact_volume_rule(target)} "
+        "Output exactly one TSV row per question."
+    )
+
+
 def _generation_directive(target: int, selection: str = "All Questions") -> str:
     """Turn a PDF content section into a bounded, grounded question batch."""
     selected_marks = {
@@ -1731,20 +2899,24 @@ def _generation_directive(target: int, selection: str = "All Questions") -> str:
     )
     band_text = ", ".join(str(mark) for mark in selected_marks)
     return (
-        "MAXIMUM QUESTION GENERATION MODE FOR THIS SECTION. This mode overrides "
-        "the core rule against creating extra questions. First preserve any explicit "
-        "questions and answers found here, then GENERATE additional distinct assessment "
-        f"questions grounded only in this section until you output {target} rows. "
+        "MAXIMUM QUESTION GENERATION MODE FOR THIS SECTION. First copy EVERY "
+        "explicit question and its printed answer from this section, using the "
+        "FULL printed stem and any printed options. Then GENERATE additional "
+        f"distinct assessment questions grounded only in this section until you output {target} rows. "
         f"Use this balanced mark quota: {quota_text}. Include every selected mark band "
         f"({band_text}); do not turn the whole section into 1-mark MCQs unless MCQs "
         "were explicitly selected. Apply the required "
-        "question_type mapping. For 2-5 mark rows put the exact printed answer "
-        'in two_to_five_options as {"A":"...","B":"..."} and A or B in '
-        "two_to_five_correct_answer; leave options and correct_answer empty. "
+        "question_type mapping. For every row fill four options A/B/C/D in the "
+        "options column. Copy printed choices when the PDF has them; otherwise "
+        "create four grounded choices and put the correct answer as one letter. "
+        "For fill-in-the-blank rows, copy the full sentence and the printed "
+        "answer into correct_answer. For 2-5 mark rows put the exact printed answer "
+        "in both correct_answer and two_to_five_correct_answer. "
         "Derive every answer strictly from facts stated in the section; never introduce "
         "outside facts. Mix the selected mark values where the material supports them. "
-        "Write easy_explanation (800-2000 characters, Steps A-E) and memory_tip "
-        "(500-1200 characters, Parts 1-5) for every row. Output exactly one TSV row per question."
+        f"{_compact_volume_rule(target)} "
+        "Output exactly one TSV row per question. Never stop "
+        f"at a sample — this section needs {target} rows."
     )
 
 
@@ -1753,10 +2925,148 @@ def _generation_continuation_directive(already_captured: List[str], target: int)
     remaining = max(0, target - len(already_captured))
     return (
         f"GENERATION CONTINUATION. You returned {len(already_captured)} of the "
-        f"requested {target} rows. Generate {remaining} additional distinct rows. "
-        "Do not repeat these questions:\n\n"
+        f"requested {target} rows. Generate {remaining} additional DISTINCT rows "
+        "grounded in this PDF section. Every new row must be a different question. "
+        "Do not repeat, rephrase, or number-shift a question listed below. "
+        "Do not output only the printed exercise/questions already listed. Invent "
+        "new questions from the chapter body. "
+        "For every 1-mark MCQ copy all four printed options into options JSON. "
+        "For 2-5 mark rows copy the full printed answer text into correct_answer "
+        "and two_to_five_correct_answer — never only a letter. "
+        "Keep the same marks value as this request; do not convert 2-5 mark "
+        "questions into 1-mark MCQs. "
+        f"{_compact_volume_rule(target or remaining or 15)} "
+        "If the previous rows were unreadable OCR, still generate NEW readable "
+        "questions from this section. Do not stop at 1 or 2 rows.\n\n"
         f"{listed}\n\nOutput the TSV header followed only by the new rows."
     )
+
+
+def _fresh_generation_directive(already_captured: List[str], target: int) -> str:
+    """Ask for wholly new questions when continuations keep repeating."""
+    listed = "\n".join(f"- {q[:110]}" for q in already_captured[:80])
+    remaining = max(15, target - len(already_captured))
+    return (
+        f"FRESH GENERATION REQUIRED. You already returned {len(already_captured)} "
+        f"rows but need {target}. Your last replies repeated questions already "
+        f"listed below. Ignore the exercise list for this reply. Read the chapter "
+        f"theory, definitions, examples, and figure captions in this section and "
+        f"invent {remaining} COMPLETELY NEW questions that are not listed below. "
+        "Use mixed marks 1-5. Each stem must test a different fact or concept. "
+        f"{_compact_volume_rule(target)} "
+        "Output the TSV header followed only by the new rows.\n\n"
+        f"{listed}"
+    )
+
+
+_MAX_TOP_UP_ROUNDS = 30
+
+
+def _top_up_directive(existing_questions: List[str], needed: int, mark: str = "") -> str:
+    listed = "\n".join(f"- {q[:110]}" for q in existing_questions[:120])
+    if mark:
+        focus = (
+            f"ALL {needed} new rows MUST be {mark} Mark questions "
+            f"(question_type {_TYPE_BY_MARK.get(mark, 'SA')}). "
+            "Do not output 1-mark rows unless this request is for 1 Mark. "
+        )
+    else:
+        focus = (
+            "Mix marks 1, 2, 3, 4, and 5 evenly. Do not turn the whole batch "
+            "into 1-mark MCQs. "
+        )
+    return (
+        f"TOP-UP GENERATION. This PDF already produced {len(existing_questions)} "
+        f"unique rows. Generate {needed} additional DISTINCT assessment questions "
+        "grounded only in this PDF content. Do not repeat or rephrase any question "
+        f"listed below. {focus}"
+        "For 1-mark MCQs copy every printed option into options JSON and put "
+        "A/B/C/D in correct_answer. For 2-5 mark rows put the full printed answer "
+        "in both correct_answer and two_to_five_correct_answer, and still include "
+        "four A/B/C/D options. "
+        f"{_compact_volume_rule(needed)} "
+        "Output the TSV header followed only by the new rows.\n\n"
+        f"{listed}"
+    )
+
+
+def _top_up_generation_if_short(
+    client,
+    model: str,
+    max_tokens: int,
+    units: List[tuple],
+    merged_tsv: str,
+    *,
+    min_questions: int,
+    max_questions: int,
+    class_value: str,
+    subject: str,
+    question_selection: str,
+    language: str,
+    board_id: str,
+) -> tuple:
+    """Run extra generation passes when Maximum mode is still below the target."""
+    prompt_tokens = 0
+    completion_tokens = 0
+    merged = merged_tsv
+    if min_questions <= 0 or max_questions <= 0:
+        return merged, prompt_tokens, completion_tokens
+
+    combined_text = "\n\n".join(text for _, text in units)[:48_000]
+    if not combined_text.strip():
+        return merged, prompt_tokens, completion_tokens
+
+    unit_name = units[0][0] if len(units) == 1 else "Full chapter"
+    effective_language = language if language and language != "auto" else detect_source_language(combined_text)
+
+    empty_rounds = 0
+    for _ in range(_MAX_TOP_UP_ROUNDS):
+        if max_questions > 0:
+            merged = _limit_mark_share(merged, max_questions, question_selection)
+        count = max(0, len(parse_tsv(merged)) - 1)
+        shorts = _short_mark_quotas(merged, max_questions, question_selection)
+        if count >= min_questions and not shorts:
+            break
+        remaining = max_questions - count
+        if remaining <= 0 and not shorts:
+            break
+        if shorts:
+            mark, mark_need = shorts[0]
+            needed = min(remaining if remaining > 0 else mark_need, mark_need, 30)
+        else:
+            mark = ""
+            needed = min(remaining, max(25, min(min_questions - count, 30)))
+        if needed <= 0:
+            break
+
+        existing = _question_texts(merged)
+        base = render_prompt(
+            combined_text, class_value, subject, unit_name,
+            question_selection, effective_language, board_id,
+        )
+        result = _stream_call(
+            client, model, max_tokens,
+            f"{base}\n\n{_top_up_directive(existing, needed, mark)}",
+        )
+        prompt_tokens += result.prompt_tokens
+        completion_tokens += result.completion_tokens
+        piece = _merge_tsv([_repair_model_tsv(result.text)])
+        if mark:
+            piece = _force_band_marks(piece, f"{mark} Mark")
+        before = count
+        if _data_row_count(piece) > 0:
+            merged = normalize_mark_columns(
+                _deduplicate_and_limit(_merge_tsv([merged, piece]), max_questions)
+            )
+        after = max(0, len(parse_tsv(merged)) - 1)
+        if after <= before:
+            empty_rounds += 1
+            if empty_rounds >= 12:
+                break
+            continue
+        empty_rounds = 0
+
+    return merged, prompt_tokens, completion_tokens
 
 
 def _resolve_keys(api_key: str, api_keys: Optional[List[str]]) -> List[str]:
@@ -1802,6 +3112,15 @@ def _build_clients(
         A list of client objects compatible with ``client.chat.completions.create(...)``.
     """
     import openai  # lazy import
+
+    if provider == "gemini":
+        clients = [c for c in (_build_gemini_client(k) for k in keys) if c]
+        if not clients:
+            raise RuntimeError(
+                "GEMINI_API_KEY is required for Kannada-medium extraction. "
+                "Set it in the backend .env file."
+            )
+        return clients
 
     # --- AZURE DIRECT MODE (fastest — no fallback overhead) ---
     if provider == "azure" and azure_config:
@@ -1902,11 +3221,30 @@ def _build_azure_client(config: Optional[dict]) -> Optional[object]:
     return raw_client
 
 
+_GEMINI_OPENAI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai/"
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+
+
+def _build_gemini_client(api_key: str):
+    """Build an OpenAI-compatible client pointed at Gemini."""
+    import openai  # lazy import
+
+    key = (api_key or "").strip()
+    if not key:
+        return None
+    return openai.OpenAI(
+        api_key=key,
+        base_url=_GEMINI_OPENAI_BASE,
+        timeout=600.0,
+        max_retries=2,
+    )
+
+
 class _AzureModelOverrideClient:
     """Wraps an Azure/Foundry client to always use the configured deployment name.
 
-    When used as a fallback, the caller passes model='gpt-4o-mini' (intended for
-    OpenAI), but Azure needs the deployment name (e.g. 'DeepSeek-V4-Pro').
+    When used as a fallback, the caller passes model='gpt-4o' (intended for
+    OpenAI), but Azure needs the Foundry deployment name (gpt-4o).
     This wrapper transparently substitutes the model in every request.
     """
 
@@ -2126,8 +3464,8 @@ def extract_tsv(
     board_id: str = "KARNATAKA_STATE",
     max_concurrency: int = 5,
     api_keys: Optional[List[str]] = None,
-    min_questions: int = 70,
-    max_questions: int = 80,
+    min_questions: int = 150,
+    max_questions: int = 250,
     provider: str = "openai",
     anthropic_keys: Optional[List[str]] = None,
     azure_config: Optional[dict] = None,
@@ -2178,8 +3516,8 @@ def extract_tsv_chapterwise(
     max_concurrency: int = 6,
     chapter_name: str = "",
     api_keys: Optional[List[str]] = None,
-    min_questions: int = 70,
-    max_questions: int = 80,
+    min_questions: int = 150,
+    max_questions: int = 250,
     provider: str = "openai",
     anthropic_keys: Optional[List[str]] = None,
     azure_config: Optional[dict] = None,
@@ -2235,17 +3573,25 @@ def extract_tsv_sectionwise(
     language: str = "auto",
     board_id: str = "KARNATAKA_STATE",
     chapter_name: str = "",
-    min_questions: int = 70,
-    max_questions: int = 80,
+    min_questions: int = 0,
+    max_questions: int = 0,
     provider: str = "openai",
     anthropic_keys: Optional[List[str]] = None,
     azure_config: Optional[dict] = None,
+    generate_from_content: bool = True,
+    correction_client=None,
+    correction_model: str = "",
 ) -> TsvExtraction:
     """Extract independent PDF page/text sections across the full key pool.
 
     Unlike mark-band fan-out, each section asks for every selected question in
     that part of the PDF. Sections are assigned round-robin to the configured
-    keys, merged in source order, deduplicated, and capped once per PDF.
+    keys, merged in source order, and deduplicated.
+
+    When *generate_from_content* is true, printed questions are kept first,
+    extra grounded questions are added up to *max_questions*, and each section
+    is fanned out by mark band so one GPT-4o reply cannot cap the whole PDF
+    at 5-6 rows.
 
     *anthropic_keys*, when given, enables automatic fallback to Anthropic Claude.
     """
@@ -2260,9 +3606,8 @@ def extract_tsv_sectionwise(
     return _extract_units(
         clients, named_sections, class_value, subject, question_selection,
         model, max_tokens, language, board_id, len(clients),
-        # Extract only questions and answers actually printed in this PDF.
-        # Do not manufacture rows to satisfy the configured 70-80 target.
-        min_questions, max_questions, False, False,
+        min_questions, max_questions, bool(generate_from_content), generate_from_content,
+        correction_client, correction_model,
     )
 
 

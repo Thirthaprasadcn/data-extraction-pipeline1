@@ -7,6 +7,8 @@ from pipeline.pdf_extract import (
     _tesseract_lang,
     _thin_scan_text_layer,
     _usable_extracted_text,
+    detect_pdf_source_type,
+    resolve_pdf_source_type,
     sanitize_extracted_text,
     split_pdf_into_sections,
 )
@@ -17,7 +19,7 @@ def test_scanned_pdf_fallback_is_balanced_across_five_keys():
     sections = split_pdf_into_sections("missing.pdf", text, desired_sections=5)
     assert len(sections) >= 5
     assert all(label.startswith("Section ") for label, _ in sections)
-    assert all(len(section) <= 9_000 for _, section in sections)
+    assert all(len(section) <= 21_000 for _, section in sections)
     lost_at_splits = max(0, len(sections) - 1)
     assert sum(len(section) for _, section in sections) >= len(text.strip()) - lost_at_splits - 10
 
@@ -55,6 +57,24 @@ def test_qa_pdf_is_not_treated_as_a_textbook():
     questions, answers = _prepare_question_and_answer_text(paper)
     assert "What is light?" in questions
     assert answers and "Energy." in answers
+
+
+def test_textbook_volume_mode_keeps_theory_for_generation():
+    theory = "Photosynthesis is how plants make food. Chlorophyll is a pigment. " * 80
+    exercises = (
+        "Exercises\n"
+        "1. What is photosynthesis?\n"
+        "2. Name the pigment in leaves.\n"
+    )
+    answers = "Answers\n1. Making food using sunlight.\n2. Chlorophyll."
+    text = theory + "\n" + exercises + "\n" + answers
+    sections = split_pdf_into_sections(
+        "missing.pdf", text, desired_sections=4, volume_mode=True,
+    )
+    assert len(sections) >= 2
+    assert "Photosynthesis is how plants make food" in sections[0][1]
+    assert "What is photosynthesis?" in sections[-1][1]
+    assert all("Chlorophyll." in body or "ANSWERS" in body for _, body in sections)
 
 
 def test_textbook_skips_theory_and_keeps_end_exercises_plus_answers():
@@ -119,6 +139,14 @@ def test_unspaced_script_dump_is_not_usable():
 def test_spaced_script_prose_is_still_usable():
     prose = ("ಧನಾತ್ಮಕ ಸಂಖ್ಯೆಗಳು ಮತ್ತು ಋಣಾತ್ಮಕ ಸಂಖ್ಯೆಗಳು ಗಣಿತದಲ್ಲಿ ಬಳಸಲಾಗುತ್ತದೆ. " * 10)
     assert _usable_extracted_text(prose, language="kn", page_count=1) is True
+
+
+def test_orphan_vowel_signs_are_not_usable():
+    garbage = (
+        "a. 2 \u25cc\u0cbe \u0cad\u0ccd\u0caf\u0cbe\u0caf (\u0cb8\u0ccd\u0c9f\u0cbe\u0c82\u0c95) "
+        "\u25cc\u0cbe \u0cad\u0ccd\u0caf\u0cbe\u0caf " * 6
+    )
+    assert _usable_extracted_text(garbage, language="kn", page_count=1) is False
 
 
 def test_large_pdf_with_thin_text_layer_needs_ocr():
@@ -208,3 +236,46 @@ def test_kannada_exercise_heading_is_detected_in_a_textbook():
     questions, answer_block = _prepare_question_and_answer_text(text)
     assert "ದ್ಯುತಿಸಂಶ್ಲೇಷಣೆ ಎಂದರೇನು?" in questions
     assert answer_block and "ಕ್ಲೋರೋಫಿಲ್" in answer_block
+
+
+def test_detect_pdf_source_type_textbook_vs_lba():
+    theory = "Photosynthesis is how plants make food. Chlorophyll is a pigment. " * 80
+    exercises = "Exercises\n1. What is photosynthesis?\n2. Name the pigment.\n"
+    answers = "Answers\n1. Making food.\n2. Chlorophyll."
+    textbook = theory + "\n" + exercises + "\n" + answers
+    assert detect_pdf_source_type(textbook) == "textbook"
+
+    lba = "1. What is light?\n2. What is sound?\n3. Define force.\n" + ("item " * 200)
+    lba += "\nAnswers\n1. Energy.\n2. Vibration.\n3. A push or pull."
+    assert detect_pdf_source_type(lba) == "lba"
+
+
+def test_resolve_pdf_source_type_honors_explicit_choice():
+    theory = "Photosynthesis is how plants make food. " * 80
+    exercises = "Exercises\n1. What is photosynthesis?\n"
+    answers = "Answers\n1. Making food."
+    textbook = theory + "\n" + exercises + "\n" + answers
+    lba = "1. What is light?\n2. What is sound?\nAnswers\n1. Energy.\n2. Vibration.\n"
+
+    assert resolve_pdf_source_type(textbook, "textbook") == "textbook"
+    assert resolve_pdf_source_type(lba, "lba") == "lba"
+    assert resolve_pdf_source_type(textbook, "lba") == "lba"
+    assert resolve_pdf_source_type(lba, "auto") == "lba"
+
+
+def test_lba_source_type_skips_volume_mode_theory_split():
+    theory = "Photosynthesis is how plants make food. Chlorophyll is a pigment. " * 80
+    exercises = (
+        "Exercises\n"
+        "1. What is photosynthesis?\n"
+        "2. Name the pigment in leaves.\n"
+    )
+    answers = "Answers\n1. Making food using sunlight.\n2. Chlorophyll."
+    text = theory + "\n" + exercises + "\n" + answers
+    lba_sections = split_pdf_into_sections(
+        "missing.pdf", text, desired_sections=4, volume_mode=True, source_type="lba",
+    )
+    joined = "\n".join(body for _, body in lba_sections)
+    assert "Photosynthesis is how plants make food" not in joined
+    assert "What is photosynthesis?" in joined
+    assert "Chlorophyll." in joined or "ANSWERS" in joined
